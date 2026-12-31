@@ -7,7 +7,7 @@ A faithful, memory-safe Rust port of **WinTin 95 v1.80** (originally created by 
 - **Original WinTin 95 Author**: **William Lees** (http://wintin.org/, `william@wintin.org`), Portions Copyright (c) William Lees 1996-2002.
 - **Original TinTin / TinTin++ Authors** (public domain, v1.64): Peter Unold, Bill Reiss, David A. Wagner, Joann Ellsworth, Jeremy C. Jack, and L. Kahn.
 - **License & Non-Commercial Terms**: In respect of William Lees's original WinTin 95 legal notice (http://wintin.org/winhlp.htm#_legal), WinTin26 is distributed for **personal, non-commercial use** on the same basis and may not be exploited for profit or distributed for a charge without written agreement from William Lees. See [LICENSE](LICENSE) and [NOTICE](NOTICE) for full terms.
-- Original WinTin 95 source and binary archives are **not** redistributed in this repository; this repository contains only the clean-room Rust reimplementation.
+- Original WinTin 95 source and binary archives are **not** redistributed in this repository; this repository contains only the Rust port and modernized GUI.
 
 ## Workspace Structure
 
