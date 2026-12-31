@@ -424,11 +424,17 @@ impl ThemePalette {
         v.extreme_bg_color = self.terminal_bg();
         v.faint_bg_color = elevated;
         v.override_text_color = None;
+        v.weak_text_color = Some(if self.is_light {
+            muted.gamma_multiply(0.85)
+        } else {
+            muted.gamma_multiply(0.68)
+        });
         v.window_corner_radius = CornerRadius::same(8);
         v.menu_corner_radius = CornerRadius::same(6);
         v.window_stroke = Stroke::new(1.0, border);
         v.selection.bg_fill = Self::rgba(self.selection_bg);
-        v.selection.stroke = Stroke::new(1.0, accent);
+        v.selection.stroke = Stroke::new(1.5, accent);
+        v.text_cursor.stroke = Stroke::new(2.0, accent);
         v.hyperlink_color = accent;
 
         v.widgets.noninteractive.bg_fill = panel;
@@ -437,10 +443,13 @@ impl ThemePalette {
         v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, fg);
         v.widgets.noninteractive.corner_radius = CornerRadius::same(6);
 
+        // Note: egui 0.38 TextEdit paints ALL real typed text (focused or unfocused)
+        // using `widgets.inactive.fg_stroke`, while `hint_text` uses `weak_text_color`.
+        // Keep `inactive.fg_stroke` crisp `fg` so real input text never looks like a dim placeholder.
         v.widgets.inactive.bg_fill = elevated;
         v.widgets.inactive.weak_bg_fill = surface;
         v.widgets.inactive.bg_stroke = Stroke::new(1.0, border);
-        v.widgets.inactive.fg_stroke = Stroke::new(1.0, muted);
+        v.widgets.inactive.fg_stroke = Stroke::new(1.0, fg);
         v.widgets.inactive.corner_radius = CornerRadius::same(6);
 
         v.widgets.hovered.bg_fill = elevated;
@@ -454,6 +463,12 @@ impl ThemePalette {
         v.widgets.active.bg_stroke = Stroke::new(1.0, accent);
         v.widgets.active.fg_stroke = Stroke::new(1.5, Color32::WHITE);
         v.widgets.active.corner_radius = CornerRadius::same(6);
+
+        v.widgets.open.bg_fill = elevated;
+        v.widgets.open.weak_bg_fill = elevated;
+        v.widgets.open.bg_stroke = Stroke::new(1.0, accent);
+        v.widgets.open.fg_stroke = Stroke::new(1.0, fg);
+        v.widgets.open.corner_radius = CornerRadius::same(6);
 
         v
     }

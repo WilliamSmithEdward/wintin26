@@ -229,7 +229,7 @@ fn show_definitions_tab(
                 state.selected_key = None;
                 state.edit_key.clear();
                 state.edit_val.clear();
-                state.edit_priority = "5".to_string();
+                state.edit_priority.clear();
                 state.validation_error = None;
             }
         }
@@ -238,6 +238,7 @@ fn show_definitions_tab(
     ui.add_space(4.0);
     ui.add(
         egui::TextEdit::singleline(&mut state.filter)
+            .id(egui::Id::unique("inspector_def_filter"))
             .desired_width(f32::INFINITY)
             .hint_text("Filter definitions..."),
     );
@@ -319,34 +320,36 @@ fn show_definitions_tab(
     ui.add_space(6.0);
 
     // Inline Add / Update / Delete editor form.
-    ui.label(RichText::new("Key / Pattern").small().color(palette.muted_fg()));
+    let lbl_key = ui.label(RichText::new("Key / Pattern").small().color(palette.muted_fg()));
     ui.add(
         egui::TextEdit::singleline(&mut state.edit_key)
+            .id(egui::Id::unique("inspector_def_key"))
             .desired_width(f32::INFINITY)
             .hint_text(state.category.key_hint()),
-    );
+    )
+    .labelled_by(lbl_key.id);
 
     if state.category != DefCategory::Antisubstitutes {
         ui.add_space(3.0);
-        ui.label(RichText::new("Value / Command").small().color(palette.muted_fg()));
+        let lbl_val = ui.label(RichText::new("Value / Command").small().color(palette.muted_fg()));
         ui.add(
             egui::TextEdit::multiline(&mut state.edit_val)
+                .id(egui::Id::unique("inspector_def_val"))
                 .desired_width(f32::INFINITY)
                 .desired_rows(2)
                 .hint_text(state.category.val_hint()),
-        );
+        )
+        .labelled_by(lbl_val.id);
     }
 
     if state.category == DefCategory::Actions {
         ui.add_space(3.0);
         ui.horizontal(|ui| {
             let lbl = ui.label(RichText::new("Priority (0-9):").small().color(palette.muted_fg()));
-            if state.edit_priority.is_empty() {
-                state.edit_priority = "5".to_string();
-            }
             ui.add(
                 egui::TextEdit::singleline(&mut state.edit_priority)
-                    .desired_width(40.0)
+                    .id(egui::Id::unique("inspector_def_priority"))
+                    .desired_width(44.0)
                     .hint_text("5"),
             )
             .labelled_by(lbl.id);
@@ -412,7 +415,7 @@ fn show_definitions_tab(
     ui.separator();
 
     // Live Trigger Tester sandbox!
-    ui.label(
+    let lbl_test = ui.label(
         RichText::new("Live Trigger & Highlight Tester")
             .small()
             .strong()
@@ -420,9 +423,11 @@ fn show_definitions_tab(
     );
     ui.add(
         egui::TextEdit::singleline(&mut state.test_line)
+            .id(egui::Id::unique("inspector_test_line"))
             .desired_width(f32::INFINITY)
             .hint_text("Paste a sample MUD line to test matches..."),
-    );
+    )
+    .labelled_by(lbl_test.id);
 
     if !state.test_line.is_empty() {
         let elapsed = engine.elapsed_secs();
@@ -697,6 +702,7 @@ fn show_path_tab(
     ui.horizontal(|ui| {
         ui.add(
             egui::TextEdit::singleline(&mut state.savepath_alias)
+                .id(egui::Id::unique("inspector_savepath_alias"))
                 .desired_width(140.0)
                 .hint_text("Alias name..."),
         );

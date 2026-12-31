@@ -27,6 +27,7 @@ pub struct ModalState {
     pub connect_host: String,
     pub connect_port: String,
     pub connect_error: Option<String>,
+    pub connect_focus_host: bool,
     pub settings_tab: SettingsTab,
     pub next_session_num: usize,
 }
@@ -42,10 +43,11 @@ impl Default for ModalState {
     fn default() -> Self {
         Self {
             active: None,
-            connect_name: "ses1".to_string(),
-            connect_host: "slothmud.org".to_string(),
-            connect_port: "6101".to_string(),
+            connect_name: String::new(),
+            connect_host: String::new(),
+            connect_port: String::new(),
             connect_error: None,
+            connect_focus_host: false,
             settings_tab: SettingsTab::ThemeAndColors,
             next_session_num: 1,
         }
@@ -54,16 +56,22 @@ impl Default for ModalState {
 
 impl ModalState {
     pub fn open_connect(&mut self, settings: &AppSettings) {
-        self.connect_name = format!("ses{}", self.next_session_num);
+        self.connect_name.clear();
         self.connect_host = settings.last_host.clone();
-        self.connect_port = settings.last_port.to_string();
+        self.connect_port = settings
+            .last_port
+            .filter(|&p| p > 0)
+            .map(|p| p.to_string())
+            .unwrap_or_default();
         self.connect_error = None;
+        self.connect_focus_host = true;
         self.active = Some(ActiveModal::Connect);
     }
 
     pub fn close(&mut self) {
         self.active = None;
         self.connect_error = None;
+        self.connect_focus_host = false;
     }
 }
 
@@ -100,6 +108,18 @@ pub fn show_active_modal(
         return actions;
     }
 
+    // Dimmed full-viewport modal backdrop blocks clicks and focus from leaking
+    // to background widgets (terminal, command bar, inspector) while a modal is open.
+    let screen_rect = ctx.content_rect();
+    egui::Area::new(egui::Id::unique("wintin_modal_backdrop"))
+        .fixed_pos(screen_rect.min)
+        .order(egui::Order::Middle)
+        .show(ctx, |ui| {
+            let (rect, _) = ui.allocate_exact_size(screen_rect.size(), egui::Sense::click());
+            ui.painter()
+                .rect_filled(rect, 0.0, Color32::from_black_alpha(120));
+        });
+
     match kind {
         ActiveModal::Connect => show_connect_modal(ctx, modal, settings, palette, &mut actions),
         ActiveModal::Settings => show_settings_modal(ctx, modal, settings, palette, &mut actions),
@@ -111,6 +131,62 @@ pub fn show_active_modal(
     actions
 }
 
+/// Split `host:port` or `host port` typed/pasted into the Host field.
+pub fn parse_connect_host_port(raw_host: &str, raw_port: &str) -> (String, String) {
+    let host_trimmed = raw_host.trim();
+    let port_trimmed = raw_port.trim();
+
+    if let Some((h, p)) = host_trimmed.rsplit_once(':') {
+        // Only split single-colon `host:port` (avoid mangling IPv6 addresses).
+        if !h.is_empty() && !h.contains(':') && p.parse::<u16>().is_ok() {
+            return (h.trim().to_string(), p.trim().to_string());
+        }
+    }
+
+    let mut ws = host_trimmed.split_whitespace();
+    if let (Some(h), Some(p), None) = (ws.next(), ws.next(), ws.next()) {
+        if p.parse::<u16>().is_ok() {
+            return (h.to_string(), p.to_string());
+        }
+    }
+
+    (host_trimmed.to_string(), port_trimmed.to_string())
+}
+
+/// Derive a clean default session name when the optional Session Name field is left empty.
+pub fn derive_default_session_name(raw_name: &str, host: &str, next_session_num: usize) -> String {
+    let trimmed = raw_name.trim();
+    if !trimmed.is_empty() {
+        return trimmed.to_string();
+    }
+
+    let host_clean = host.trim().trim_matches(|c| c == '[' || c == ']');
+    let parts: Vec<&str> = host_clean.split('.').filter(|s| !s.is_empty()).collect();
+    let is_ipv4 = parts.len() == 4 && parts.iter().all(|p| p.parse::<u8>().is_ok());
+
+    if !is_ipv4 && !parts.is_empty() {
+        let candidate = if parts.len() >= 3
+            && matches!(
+                parts[0].to_ascii_lowercase().as_str(),
+                "www" | "play" | "mud" | "game" | "connect"
+            ) {
+            parts[1]
+        } else {
+            parts[0]
+        };
+        let sanitized: String = candidate
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+            .take(24)
+            .collect();
+        if !sanitized.is_empty() {
+            return sanitized;
+        }
+    }
+
+    format!("ses{next_session_num}")
+}
+
 fn show_connect_modal(
     ctx: &Context,
     modal: &mut ModalState,
@@ -119,49 +195,88 @@ fn show_connect_modal(
     actions: &mut Vec<DialogAction>,
 ) {
     let mut open = true;
+    let host_id = egui::Id::unique("connect_mud_host");
+    let port_id = egui::Id::unique("connect_mud_port");
+    let name_id = egui::Id::unique("connect_session_name");
+
     egui::Window::new("Connect to MUD")
         .open(&mut open)
+        .order(egui::Order::Foreground)
         .collapsible(false)
         .resizable(false)
         .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-        .fixed_size(Vec2::new(470.0, 380.0))
+        .fixed_size(Vec2::new(490.0, 395.0))
         .show(ctx, |ui| {
             ui.label(
-                RichText::new("Enter a MUD server address or pick a saved profile.")
+                RichText::new("Enter a MUD host and port (or host:port) and press Enter, or launch a saved profile below.")
                     .small()
                     .color(palette.muted_fg()),
             );
             ui.add_space(8.0);
 
+            let mut submit_connect = false;
+
             egui::Grid::new("connect_grid")
                 .num_columns(2)
                 .spacing([10.0, 8.0])
                 .show(ui, |ui| {
-                    let lbl_name = ui.label("Session Name:");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut modal.connect_name)
-                            .desired_width(300.0)
-                            .hint_text("ses1"),
-                    )
-                    .labelled_by(lbl_name.id);
-                    ui.end_row();
-
                     let lbl_host = ui.label("MUD Host:");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut modal.connect_host)
-                            .desired_width(300.0)
-                            .hint_text("e.g. slothmud.org"),
-                    )
-                    .labelled_by(lbl_host.id);
+                    let host_resp = ui
+                        .add(
+                            egui::TextEdit::singleline(&mut modal.connect_host)
+                                .id(host_id)
+                                .desired_width(315.0)
+                                .hint_text("e.g. mud.example.com or host:port"),
+                        )
+                        .labelled_by(lbl_host.id);
+
+                    if modal.connect_focus_host {
+                        host_resp.request_focus();
+                        if !modal.connect_host.is_empty() {
+                            let len = modal.connect_host.chars().count();
+                            if let Some(mut edit_state) = egui::TextEdit::load_state(ctx, host_id) {
+                                edit_state.cursor.set_char_range(Some(
+                                    egui::text::CCursorRange::two(
+                                        egui::text::CCursor::new(0),
+                                        egui::text::CCursor::new(len),
+                                    ),
+                                ));
+                                edit_state.store(ctx, host_id);
+                            }
+                        }
+                        modal.connect_focus_host = false;
+                    }
+                    if host_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        submit_connect = true;
+                    }
                     ui.end_row();
 
                     let lbl_port = ui.label("Port:");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut modal.connect_port)
-                            .desired_width(110.0)
-                            .hint_text("e.g. 6101"),
-                    )
-                    .labelled_by(lbl_port.id);
+                    let port_resp = ui
+                        .add(
+                            egui::TextEdit::singleline(&mut modal.connect_port)
+                                .id(port_id)
+                                .desired_width(110.0)
+                                .hint_text("e.g. 4000"),
+                        )
+                        .labelled_by(lbl_port.id);
+                    if port_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        submit_connect = true;
+                    }
+                    ui.end_row();
+
+                    let lbl_name = ui.label("Session Name:");
+                    let name_resp = ui
+                        .add(
+                            egui::TextEdit::singleline(&mut modal.connect_name)
+                                .id(name_id)
+                                .desired_width(315.0)
+                                .hint_text(format!("Optional (auto, e.g. ses{})", modal.next_session_num)),
+                        )
+                        .labelled_by(lbl_name.id);
+                    if name_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        submit_connect = true;
+                    }
                     ui.end_row();
                 });
 
@@ -178,51 +293,49 @@ fn show_connect_modal(
                 .fill(palette.accent());
 
                 if ui.add(connect_btn).clicked() {
-                    let host = modal.connect_host.trim();
-                    let name = modal.connect_name.trim();
-                    let port_res = modal.connect_port.trim().parse::<u16>();
+                    submit_connect = true;
+                }
 
-                    if name.is_empty() {
-                        modal.connect_error = Some("Please enter a session name.".to_string());
-                    } else if host.is_empty() {
+                if ui.button("Save as Profile").clicked() {
+                    let (host, port_str) =
+                        parse_connect_host_port(&modal.connect_host, &modal.connect_port);
+                    if host.is_empty() {
                         modal.connect_error =
-                            Some("Specify the full address of the MUD (e.g. slothmud.org).".to_string());
-                    } else if let Some(port) = port_res.ok().filter(|&p| p > 0) {
-                        settings.last_host = host.to_string();
-                        settings.last_port = port;
-                        modal.next_session_num += 1;
-                        actions.push(DialogAction::Connect {
-                            name: name.to_string(),
-                            host: host.to_string(),
+                            Some("Enter a MUD host before saving a profile.".to_string());
+                    } else if let Some(port) = port_str.parse::<u16>().ok().filter(|&p| p > 0) {
+                        let name = derive_default_session_name(
+                            &modal.connect_name,
+                            &host,
+                            modal.next_session_num,
+                        );
+                        modal.connect_host = host.clone();
+                        modal.connect_port = port.to_string();
+                        modal.connect_error = None;
+                        settings.profiles.retain(|p| p.name != name);
+                        settings.profiles.push(MudProfile {
+                            name,
+                            host,
                             port,
+                            startup_script: String::new(),
                         });
                         actions.push(DialogAction::SettingsChanged {
                             reload_fonts: false,
                         });
-                        modal.close();
                     } else {
                         modal.connect_error =
                             Some("Port must be a valid number between 1 and 65535.".to_string());
                     }
                 }
 
-                if ui.button("Save as Profile").clicked() {
-                    if let Ok(port) = modal.connect_port.trim().parse::<u16>() {
-                        let host = modal.connect_host.trim().to_string();
-                        let name = modal.connect_name.trim().to_string();
-                        if !host.is_empty() && !name.is_empty() {
-                            settings.profiles.retain(|p| p.name != name);
-                            settings.profiles.push(MudProfile {
-                                name,
-                                host,
-                                port,
-                                startup_script: String::new(),
-                            });
-                            actions.push(DialogAction::SettingsChanged {
-                                reload_fonts: false,
-                            });
-                        }
-                    }
+                let has_any = !modal.connect_host.is_empty()
+                    || !modal.connect_port.is_empty()
+                    || !modal.connect_name.is_empty();
+                if ui.add_enabled(has_any, egui::Button::new("Clear")).clicked() {
+                    modal.connect_host.clear();
+                    modal.connect_port.clear();
+                    modal.connect_name.clear();
+                    modal.connect_error = None;
+                    modal.connect_focus_host = true;
                 }
 
                 if ui.button("Launch Local Demo MUD").clicked() {
@@ -231,6 +344,34 @@ fn show_connect_modal(
                 }
             });
 
+            if submit_connect {
+                let (host, port_str) =
+                    parse_connect_host_port(&modal.connect_host, &modal.connect_port);
+                let port_res = port_str.parse::<u16>();
+
+                if host.is_empty() {
+                    modal.connect_error =
+                        Some("Specify the address of the MUD (e.g. mud.example.com).".to_string());
+                } else if let Some(port) = port_res.ok().filter(|&p| p > 0) {
+                    let name = derive_default_session_name(
+                        &modal.connect_name,
+                        &host,
+                        modal.next_session_num,
+                    );
+                    settings.last_host = host.clone();
+                    settings.last_port = Some(port);
+                    modal.next_session_num += 1;
+                    actions.push(DialogAction::Connect { name, host, port });
+                    actions.push(DialogAction::SettingsChanged {
+                        reload_fonts: false,
+                    });
+                    modal.close();
+                } else {
+                    modal.connect_error =
+                        Some("Port must be a valid number between 1 and 65535.".to_string());
+                }
+            }
+
             ui.add_space(10.0);
             ui.separator();
             ui.label(RichText::new("Saved Profiles").strong().small());
@@ -238,11 +379,20 @@ fn show_connect_modal(
 
             let mut delete_idx: Option<usize> = None;
             let mut launch_profile: Option<MudProfile> = None;
+            let mut fill_profile: Option<MudProfile> = None;
 
             ScrollArea::vertical()
                 .id_salt("connect_profiles_scroll")
                 .max_height(145.0)
                 .show(ui, |ui| {
+                    if settings.profiles.is_empty() {
+                        ui.label(
+                            RichText::new("No saved profiles yet. Enter a server above and click Save as Profile.")
+                                .small()
+                                .italics()
+                                .color(palette.muted_fg()),
+                        );
+                    }
                     for (idx, prof) in settings.profiles.iter().enumerate() {
                         egui::Frame::new()
                             .fill(palette.surface_bg())
@@ -264,7 +414,21 @@ fn show_connect_modal(
                                             if ui.small_button("Delete").clicked() {
                                                 delete_idx = Some(idx);
                                             }
-                                            if ui.small_button("Connect").clicked() {
+                                            if ui
+                                                .small_button("Edit")
+                                                .on_hover_text("Copy into the fields above")
+                                                .clicked()
+                                            {
+                                                fill_profile = Some(prof.clone());
+                                            }
+                                            if ui
+                                                .small_button("Launch")
+                                                .on_hover_text(format!(
+                                                    "Connect to {} ({}:{})",
+                                                    prof.name, prof.host, prof.port
+                                                ))
+                                                .clicked()
+                                            {
                                                 launch_profile = Some(prof.clone());
                                             }
                                         },
@@ -281,16 +445,18 @@ fn show_connect_modal(
                     reload_fonts: false,
                 });
             }
+            if let Some(prof) = fill_profile {
+                modal.connect_name = prof.name;
+                modal.connect_host = prof.host;
+                modal.connect_port = prof.port.to_string();
+                modal.connect_error = None;
+                modal.connect_focus_host = true;
+            }
             if let Some(prof) = launch_profile {
-                settings.last_host = prof.host.clone();
-                settings.last_port = prof.port;
                 actions.push(DialogAction::Connect {
                     name: prof.name,
                     host: prof.host,
                     port: prof.port,
-                });
-                actions.push(DialogAction::SettingsChanged {
-                    reload_fonts: false,
                 });
                 modal.close();
             }
@@ -314,6 +480,7 @@ fn show_settings_modal(
 
     egui::Window::new("Appearance, Fonts & Wrapping")
         .open(&mut open)
+        .order(egui::Order::Foreground)
         .collapsible(false)
         .resizable(false)
         .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
@@ -576,6 +743,7 @@ fn show_msp_modal(
 
     egui::Window::new("MUD Sound Protocol (MSP)")
         .open(&mut open)
+        .order(egui::Order::Foreground)
         .collapsible(false)
         .resizable(false)
         .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
@@ -608,6 +776,7 @@ fn show_msp_modal(
                 if ui
                     .add(
                         egui::TextEdit::singleline(&mut settings.msp_dir)
+                            .id(egui::Id::unique("msp_dir_input"))
                             .desired_width(305.0)
                             .hint_text(r"e.g. C:\Sounds\MudSounds"),
                     )
@@ -656,6 +825,7 @@ fn show_shortcuts_modal(ctx: &Context, modal: &mut ModalState, palette: &ThemePa
     let mut open = true;
     egui::Window::new("Keyboard Shortcuts")
         .open(&mut open)
+        .order(egui::Order::Foreground)
         .collapsible(false)
         .resizable(false)
         .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
@@ -701,6 +871,7 @@ fn show_about_modal(ctx: &Context, modal: &mut ModalState, palette: &ThemePalett
     let mut open = true;
     egui::Window::new("About WinTin26")
         .open(&mut open)
+        .order(egui::Order::Foreground)
         .collapsible(false)
         .resizable(false)
         .anchor(Align2::CENTER_CENTER, Vec2::ZERO)

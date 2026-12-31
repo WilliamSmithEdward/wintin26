@@ -648,6 +648,7 @@ fn show_search_overlay(
                     ui.horizontal(|ui| {
                         let resp = ui.add(
                             egui::TextEdit::singleline(&mut state.search_query)
+                                .id(Id::unique("terminal_search_input"))
                                 .desired_width(160.0)
                                 .hint_text("Find in scrollback...")
                                 .font(TextStyle::Body),

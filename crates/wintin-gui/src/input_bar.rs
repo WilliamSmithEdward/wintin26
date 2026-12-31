@@ -22,6 +22,7 @@ pub enum InputBarAction {
 pub struct InputBarState {
     pub text: String,
     pub request_focus: bool,
+    pub move_cursor_to_end: bool,
     pub history_index: Option<usize>,
     pub history_prefix: String,
     pub draft_before_history: String,
@@ -253,9 +254,12 @@ pub fn show_input_bar(
 
                 // Consume Enter/Tab/Up/Down before TextEdit when focused so there is zero focus flicker.
                 let is_focused = ui.memory(|m| m.has_focus(input_id));
+                if modal_open && is_focused {
+                    ui.memory_mut(|m| m.surrender_focus(input_id));
+                }
                 let mut submit_now = false;
                 let mut insert_newline = false;
-                let mut move_cursor_end = false;
+                let mut move_cursor_end = std::mem::take(&mut state.move_cursor_to_end);
 
                 if is_focused && !modal_open {
                     let (enter, shift_enter, up, down, tab, esc) = ui.input_mut(|i| {
@@ -305,6 +309,7 @@ pub fn show_input_bar(
                         Vec2::new(avail_w, 54.0),
                         egui::TextEdit::multiline(&mut state.text)
                             .id(input_id)
+                            .interactive(!modal_open)
                             .font(FontId::monospace(font_size.clamp(12.0, 17.0)))
                             .desired_width(avail_w)
                             .lock_focus(true)
@@ -315,6 +320,7 @@ pub fn show_input_bar(
                         Vec2::new(avail_w, 28.0),
                         egui::TextEdit::singleline(&mut state.text)
                             .id(input_id)
+                            .interactive(!modal_open)
                             .password(password_mode)
                             .font(FontId::monospace(font_size.clamp(12.0, 17.0)))
                             .desired_width(avail_w)
@@ -362,7 +368,7 @@ pub fn show_input_bar(
                 .corner_radius(CornerRadius::same(6))
                 .min_size(Vec2::new(66.0, 28.0));
 
-                if ui.add(send_btn).clicked() {
+                if ui.add_enabled(!modal_open, send_btn).clicked() {
                     submit_now = true;
                     state.request_focus = true;
                 }

@@ -1,9 +1,10 @@
-use egui::Vec2;
+use egui::{Key, Modifiers, Vec2};
 use egui_kittest::kittest::Queryable;
 use egui_kittest::Harness;
+use std::net::TcpListener;
 use std::path::PathBuf;
 use wintin_core::WIN_MAIN;
-use wintin_gui::dialogs::ActiveModal;
+use wintin_gui::dialogs::{derive_default_session_name, parse_connect_host_port, ActiveModal};
 use wintin_gui::panels::{DefCategory, InspectorTab};
 use wintin_gui::theme::ThemePreset;
 use wintin_gui::WinTinApp;
@@ -146,6 +147,185 @@ fn gui_password_masking_and_bpp_smart_client_rendering() {
     harness.run_steps(3);
     assert!(harness.query_by_label("Wear").is_some());
     assert_eq!(harness.query_all_by_label("Drop").count(), 2);
+}
+
+#[test]
+fn gui_connect_modal_focus_typing_replace_and_custom_mud_connection() {
+    // Bind a real loopback listener and keep accepted sockets alive until the test ends.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+    let local_port = listener.local_addr().unwrap().port();
+    let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+    let accept_handle = std::thread::spawn(move || {
+        let mut sockets = Vec::new();
+        for _ in 0..2 {
+            if let Ok((stream, _)) = listener.accept() {
+                sockets.push(stream);
+            }
+        }
+        let _ = stop_rx.recv();
+        drop(sockets);
+    });
+
+    // 1. Fresh install: last_host is empty, last_port is None (no slothmud pre-filled!).
+    let mut app = WinTinApp::new_headless();
+    app.input_state.request_focus = true;
+    assert!(app.settings.last_host.is_empty());
+    assert!(app.settings.last_port.is_none());
+
+    let mut harness = Harness::builder()
+        .with_size(Vec2::new(1100.0, 720.0))
+        .build_ui_state(
+            |ui, state: &mut WinTinApp| {
+                state.render_ui(ui);
+            },
+            app,
+        );
+    harness.run_steps(2);
+
+    // Open Connect modal via Ctrl+K while bottom command bar had focus!
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::K);
+    harness.run_steps(3);
+    assert_eq!(
+        harness.state().modal_state.active,
+        Some(ActiveModal::Connect)
+    );
+    // Only ONE button labeled "Connect" should exist (Saved Profiles uses "Launch").
+    assert_eq!(harness.query_all_by_label("Connect").count(), 1);
+    assert_eq!(harness.query_all_by_label("Launch").count(), 1);
+
+    // Immediately type custom host without clicking first -> must go to MUD Host, NOT bottom bar!
+    harness.input_mut().events.push(egui::Event::Text("127.0.0.1".to_string()));
+    harness.run_steps(2);
+    assert_eq!(harness.state().modal_state.connect_host, "127.0.0.1");
+    assert!(
+        harness.state().input_state.text.is_empty(),
+        "keystrokes must not leak into bottom command bar while Connect modal is open"
+    );
+
+    // Press Tab to move to Port, type local_port, press Enter to connect!
+    harness.key_press(Key::Tab);
+    harness.run_steps(2);
+    harness
+        .input_mut()
+        .events
+        .push(egui::Event::Text(local_port.to_string()));
+    harness.run_steps(2);
+    assert_eq!(
+        harness.state().modal_state.connect_port,
+        local_port.to_string()
+    );
+
+    harness.key_press(Key::Enter);
+    harness.run_steps(3);
+
+    // Must have closed modal and connected to 127.0.0.1:local_port (NEVER slothmud.org!).
+    assert_eq!(harness.state().modal_state.active, None);
+    let ses = harness
+        .state()
+        .engine
+        .active_session()
+        .expect("should have created custom session");
+    assert_eq!(ses.host, "127.0.0.1");
+    assert_eq!(ses.port, local_port);
+    assert_ne!(ses.host, "slothmud.org");
+
+    // 2. Simulate an existing config that previously had last_host = "slothmud.org" & port 6101:
+    // Opening Connect should auto-select the old host so typing `127.0.0.1:<port>` replaces it immediately!
+    harness.state_mut().settings.last_host = "slothmud.org".to_string();
+    harness.state_mut().settings.last_port = Some(6101);
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::K);
+    harness.run_steps(3);
+    assert_eq!(harness.state().modal_state.connect_host, "slothmud.org");
+
+    let replacement = format!("127.0.0.1:{local_port}");
+    harness
+        .input_mut()
+        .events
+        .push(egui::Event::Text(replacement));
+    harness.run_steps(2);
+    assert_eq!(
+        harness.state().modal_state.connect_host,
+        format!("127.0.0.1:{local_port}"),
+        "typing right after opening Connect must replace the auto-selected previous host"
+    );
+
+    harness.key_press(Key::Enter);
+    harness.run_steps(3);
+    assert_eq!(harness.state().modal_state.active, None);
+    let ses2 = harness
+        .state()
+        .engine
+        .active_session()
+        .expect("second custom session should be active");
+    assert_eq!(ses2.host, "127.0.0.1");
+    assert_eq!(ses2.port, local_port);
+    assert_eq!(harness.state().engine.sessions.len(), 2);
+
+    drop(harness);
+    let _ = stop_tx.send(());
+    let _ = accept_handle.join();
+}
+
+#[test]
+fn gui_inspector_priority_can_be_cleared_and_theme_input_contrast_is_distinct() {
+    // Verify host:port parsing and auto-session naming helpers.
+    assert_eq!(
+        parse_connect_host_port("aardmud.org:23", "6101"),
+        ("aardmud.org".to_string(), "23".to_string())
+    );
+    assert_eq!(
+        parse_connect_host_port("play.mymud.net 4000", ""),
+        ("play.mymud.net".to_string(), "4000".to_string())
+    );
+    assert_eq!(
+        derive_default_session_name("", "aardmud.org", 1),
+        "aardmud".to_string()
+    );
+    assert_eq!(
+        derive_default_session_name("", "play.mymud.net", 1),
+        "mymud".to_string()
+    );
+    assert_eq!(
+        derive_default_session_name("", "127.0.0.1", 3),
+        "ses3".to_string()
+    );
+
+    // Verify every theme preset gives real input text a brighter/distinct color from placeholder hint text.
+    for &preset in ThemePreset::ALL {
+        let vis = preset.palette().to_egui_visuals();
+        assert_ne!(
+            vis.widgets.inactive.fg_stroke.color,
+            vis.weak_text_color(),
+            "Theme {:?} must distinguish real TextEdit text from placeholder hint text",
+            preset
+        );
+    }
+
+    // Verify Priority (0-9) input in Inspector -> Definitions -> Actions can be cleared without snapping back to "5"!
+    let mut app = WinTinApp::new_headless();
+    app.settings.show_inspector = true;
+    app.inspector_state.tab = InspectorTab::Definitions;
+    app.inspector_state.category = DefCategory::Actions;
+    app.inspector_state.edit_priority = "5".to_string();
+
+    let mut harness = Harness::builder()
+        .with_size(Vec2::new(1100.0, 720.0))
+        .build_ui_state(
+            |ui, state: &mut WinTinApp| {
+                state.render_ui(ui);
+            },
+            app,
+        );
+    harness.run_steps(2);
+
+    // Clearing edit_priority must STAY empty across subsequent frames!
+    harness.state_mut().inspector_state.edit_priority.clear();
+    harness.run_steps(4);
+    assert_eq!(
+        harness.state().inspector_state.edit_priority,
+        "",
+        "Clearing Priority field must not immediately re-fill '5' on the next frame"
+    );
 }
 
 /// Optional visual inspection render test: renders 6 key GUI states via headless

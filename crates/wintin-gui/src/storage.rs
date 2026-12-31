@@ -44,7 +44,7 @@ pub struct AppSettings {
 
     // Quick Connect last used + saved MUD profiles.
     pub last_host: String,
-    pub last_port: u16,
+    pub last_port: Option<u16>,
     pub profiles: Vec<MudProfile>,
 }
 
@@ -68,8 +68,8 @@ impl Default for AppSettings {
             msp_require_newline: false,
             msp_echo: false,
             msp_dir: String::new(),
-            last_host: "slothmud.org".to_string(),
-            last_port: 6101,
+            last_host: String::new(),
+            last_port: None,
             profiles: vec![MudProfile {
                 name: "SlothMUD".to_string(),
                 host: "slothmud.org".to_string(),

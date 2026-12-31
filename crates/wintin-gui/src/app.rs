@@ -100,7 +100,11 @@ impl WinTinApp {
         let num_wins = engine.windows.len();
         let mut modal_state = ModalState::default();
         modal_state.connect_host = settings.last_host.clone();
-        modal_state.connect_port = settings.last_port.to_string();
+        modal_state.connect_port = settings
+            .last_port
+            .filter(|&p| p > 0)
+            .map(|p| p.to_string())
+            .unwrap_or_default();
 
         Self {
             engine,
@@ -534,7 +538,9 @@ impl WinTinApp {
                             self.set_toast("Output buffer cleared");
                         }
                         TerminalAction::FocusInput => {
-                            self.input_state.request_focus = true;
+                            if !modal_open {
+                                self.input_state.request_focus = true;
+                            }
                         }
                         TerminalAction::OpenUrl(url) => {
                             ctx.copy_text(url.clone());
@@ -550,7 +556,8 @@ impl WinTinApp {
         for act in dialog_actions {
             match act {
                 DialogAction::Connect { name, host, port } => {
-                    if let Err(err) = self.engine.create_session(&name, &host, port) {
+                    let unique_name = self.unique_session_name(&name);
+                    if let Err(err) = self.engine.create_session(&unique_name, &host, port) {
                         self.engine.tintin_puts(&err, None);
                     }
                     self.active_window_tab = WIN_MAIN;
@@ -584,10 +591,26 @@ impl WinTinApp {
         }
     }
 
+    fn unique_session_name(&self, preferred: &str) -> String {
+        let base = preferred.trim();
+        let base = if base.is_empty() { "ses" } else { base };
+        if self.engine.find_session_index(base).is_none() {
+            return base.to_string();
+        }
+        for n in 2..=9999 {
+            let candidate = format!("{base}{n}");
+            if self.engine.find_session_index(&candidate).is_none() {
+                return candidate;
+            }
+        }
+        format!("{base}_new")
+    }
+
     fn handle_global_shortcuts(&mut self, ctx: &Context) {
         let mut open_connect = false;
         let mut toggle_inspector = false;
         let mut open_search = false;
+        let mut close_search = false;
         let mut copy_sel = false;
         let mut select_all = false;
         let mut typed_unfocused = String::new();
@@ -596,16 +619,20 @@ impl WinTinApp {
 
         let any_text_focused = ctx.egui_wants_keyboard_input();
         let modal_open = self.modal_state.active.is_some();
+        let search_open = self.terminal_states[self.active_window_tab].search_open;
 
         ctx.input_mut(|i| {
             if i.consume_key(Modifiers::COMMAND, Key::K) {
                 open_connect = true;
             }
-            if i.consume_key(Modifiers::COMMAND, Key::D) {
+            if !modal_open && i.consume_key(Modifiers::COMMAND, Key::D) {
                 toggle_inspector = true;
             }
-            if i.consume_key(Modifiers::COMMAND, Key::F) {
+            if !modal_open && i.consume_key(Modifiers::COMMAND, Key::F) {
                 open_search = true;
+            }
+            if !modal_open && search_open && !any_text_focused && i.consume_key(Modifiers::NONE, Key::Escape) {
+                close_search = true;
             }
             if i.consume_key(Modifiers::COMMAND, Key::Plus)
                 || i.consume_key(Modifiers::COMMAND, Key::Equals)
@@ -624,7 +651,8 @@ impl WinTinApp {
             if !any_text_focused && !modal_open && i.consume_key(Modifiers::COMMAND, Key::A) {
                 select_all = true;
             }
-            if !any_text_focused && !modal_open {
+            let pointer_clicking = i.pointer.any_pressed() || i.pointer.any_click() || i.pointer.any_released();
+            if !any_text_focused && !modal_open && !pointer_clicking {
                 for ev in &i.events {
                     if let egui::Event::Text(t) = ev {
                         typed_unfocused.push_str(t);
@@ -634,7 +662,11 @@ impl WinTinApp {
         });
 
         if open_connect {
-            self.modal_state.open_connect(&self.settings);
+            if self.modal_state.active == Some(ActiveModal::Connect) {
+                self.modal_state.connect_focus_host = true;
+            } else {
+                self.modal_state.open_connect(&self.settings);
+            }
         }
         if toggle_inspector {
             self.settings.show_inspector = !self.settings.show_inspector;
@@ -642,6 +674,9 @@ impl WinTinApp {
         }
         if open_search {
             self.terminal_states[self.active_window_tab].open_search();
+        }
+        if close_search {
+            self.terminal_states[self.active_window_tab].close_search();
         }
         if copy_sel {
             if let Some(txt) = self.terminal_states[self.active_window_tab]
@@ -658,6 +693,7 @@ impl WinTinApp {
         if !typed_unfocused.is_empty() {
             self.input_state.text.push_str(&typed_unfocused);
             self.input_state.request_focus = true;
+            self.input_state.move_cursor_to_end = true;
         }
         if zoom_delta != 0.0 {
             self.settings.font_size = (self.settings.font_size + zoom_delta).clamp(10.0, 26.0);
