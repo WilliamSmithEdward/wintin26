@@ -1,0 +1,54 @@
+WinTin26 License and Legal Notice
+
+WinTin26 is a Rust port and modernization of WinTin 95 (originally authored by
+William Lees, http://wintin.org/) and the public-domain TinTin++ MUD client
+(originally authored by Peter Unold, Bill Reiss, David A. Wagner, Joann
+Ellsworth, Jeremy C. Jack, and L. Kahn).
+
+In respect of the original WinTin 95 legal terms by William Lees
+(http://wintin.org/winhlp.htm#_legal):
+
+1. Personal Use and Redistribution:
+   You may use WinTin26 freely for personal use, and distribute it to others
+   on the same non-commercial basis, provided this license and attribution
+   notice is preserved.
+
+2. Non-Commercial Restriction:
+   You may not exploit WinTin26 (or the WinTin 95 design and behavior it
+   ports) for profit or make any charge for distributing it without obtaining
+   written agreement from the original WinTin 95 author, William Lees
+   (william@wintin.org, http://wintin.org/).
+
+3. Public-Domain TinTin++ Core:
+   WinTin 95 incorporated a port of the public-domain TinTin++ codebase.
+   Nothing in this notice restricts the public-domain status of TinTin++ or
+   the rights of its original authors.
+
+4. No Warranty:
+   This software is provided "as is", without warranty of any kind, express or
+   implied, including but not limited to fitness for a particular purpose. The
+   authors and contributors shall not be held responsible for any consequences
+   resulting from its use.
+
+Original WinTin 95 Legal Notice (William Lees, http://wintin.org/):
+
+  "You may use this version freely for personal use, and give it to others on
+  the same basis. The program and help files are copyright: all rights are
+  reserved and all other use is prohibited. In particular you may not exploit
+  Wintin 95 for profit or make any charge for distributing it without
+  obtaining my agreement in writing.
+
+  I'm sure the code is riddled with bugs. This program is intended to be used
+  for pleasure. I make no representations that it is fit for any purpose, and
+  I won't be held responsible for any consequences should it fail to work
+  properly, which it probably will.
+
+  I will probably distribute any future versions of Wintin 95 on the same
+  basis, but I reserve the right not to.
+
+  Wintin 95 incorporates a port of the public-domain Tintin++ code. This legal
+  notice is not intended to make a claim on that code or restrict the rights
+  of its authors in any way.
+
+  William Lees
+  william@wintin.org http://www.wintin.org"

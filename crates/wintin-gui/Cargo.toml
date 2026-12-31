@@ -1,0 +1,24 @@
+[package]
+name = "wintin-gui"
+version.workspace = true
+edition.workspace = true
+license-file = "../../LICENSE"
+description = "Modernized 2026 desktop GUI for WinTin26 built with egui/eframe"
+
+[[bin]]
+name = "wintin26"
+path = "src/main.rs"
+
+[dependencies]
+wintin-core = { path = "../wintin-core" }
+eframe = { version = "0.38", default-features = false, features = ["accesskit", "default_fonts", "system_fonts", "wgpu", "wayland", "x11"] }
+egui = "0.38"
+rfd = "0.17"
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Media_Audio", "Win32_System_Diagnostics_Debug"] }
+
+[dev-dependencies]
+egui_kittest = { version = "0.38", features = ["snapshot", "wgpu"] }

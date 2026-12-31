@@ -1,0 +1,787 @@
+//! High-performance virtualized 2026 Terminal Viewport widget (`egui`).
+//!
+//! Renders only visible rows (`O(visible_rows)` per frame, smooth at 200,000+ lines),
+//! draws true ANSI foreground + background rectangles (fixing WinTin 95's `RGB(1,0,0)` bug),
+//! supports exact character-cell multi-line selection (fixing WinTin 95's raw-ANSI
+//! column offset bug), live Ctrl+F search highlights, clickable URLs, and a floating
+//! scroll-lock pill when scrolled back in history.
+
+use crate::fonts::MONO_BOLD_FAMILY;
+use crate::theme::ThemePalette;
+use egui::{
+    Align2, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Id, Key, Margin, Modifiers,
+    Pos2, Rect, Response, RichText, ScrollArea, Sense, Stroke, TextFormat, TextStyle, Ui, Vec2,
+    text::LayoutJob,
+};
+use std::collections::HashMap;
+use wintin_core::{ScreenBuffer, ScreenLine, SearchMatch};
+
+/// Character cell position inside a `ScreenBuffer`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct CellPos {
+    pub line: usize,
+    pub col: usize,
+}
+
+/// Actions requested by the terminal viewport for the parent app to fulfill.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TerminalAction {
+    CopyText(String),
+    SaveSelectionToFile(String),
+    ClearBuffer,
+    FocusInput,
+    OpenUrl(String),
+}
+
+/// Persistent view state for a terminal viewport (scroll lock, selection, search).
+#[derive(Debug, Clone)]
+pub struct TerminalViewState {
+    pub follow_tail: bool,
+    pub unread_while_scrolled: usize,
+    pub last_seen_lines: usize,
+    pub last_seen_version: u64,
+    pub last_seen_purged: u64,
+    pub scroll_to_line: Option<usize>,
+
+    pub selection_anchor: Option<CellPos>,
+    pub selection_head: Option<CellPos>,
+    pub dragging: bool,
+
+    // Ctrl+F search bar state
+    pub search_open: bool,
+    pub search_query: String,
+    pub search_case_sensitive: bool,
+    pub search_matches: Vec<SearchMatch>,
+    pub search_current: usize,
+    pub search_dirty: bool,
+    pub focus_search_next: bool,
+}
+
+impl Default for TerminalViewState {
+    fn default() -> Self {
+        Self {
+            follow_tail: true,
+            unread_while_scrolled: 0,
+            last_seen_lines: 0,
+            last_seen_version: 0,
+            last_seen_purged: 0,
+            scroll_to_line: None,
+            selection_anchor: None,
+            selection_head: None,
+            dragging: false,
+            search_open: false,
+            search_query: String::new(),
+            search_case_sensitive: false,
+            search_matches: Vec::new(),
+            search_current: 0,
+            search_dirty: false,
+            focus_search_next: false,
+        }
+    }
+}
+
+impl TerminalViewState {
+    pub fn clear_selection(&mut self) {
+        self.selection_anchor = None;
+        self.selection_head = None;
+        self.dragging = false;
+    }
+
+    pub fn has_selection(&self) -> bool {
+        matches!(
+            (self.selection_anchor, self.selection_head),
+            (Some(a), Some(b)) if a != b
+        )
+    }
+
+    pub fn ordered_selection(&self) -> Option<(CellPos, CellPos)> {
+        let (a, b) = (self.selection_anchor?, self.selection_head?);
+        if a == b {
+            None
+        } else if a <= b {
+            Some((a, b))
+        } else {
+            Some((b, a))
+        }
+    }
+
+    pub fn select_all(&mut self, buf: &ScreenBuffer) {
+        if buf.is_empty() {
+            return;
+        }
+        let last_row = buf.len() - 1;
+        let last_col = buf
+            .get(last_row)
+            .map(|l| l.plain.chars().count())
+            .unwrap_or(0);
+        self.selection_anchor = Some(CellPos { line: 0, col: 0 });
+        self.selection_head = Some(CellPos {
+            line: last_row,
+            col: last_col,
+        });
+    }
+
+    pub fn selected_text(&self, buf: &ScreenBuffer) -> Option<String> {
+        let (start, end) = self.ordered_selection()?;
+        Some(buf.extract_selection(start.line, start.col, end.line, end.col))
+    }
+
+    pub fn open_search(&mut self) {
+        self.search_open = true;
+        self.focus_search_next = true;
+        self.search_dirty = true;
+    }
+
+    pub fn close_search(&mut self) {
+        self.search_open = false;
+        self.search_matches.clear();
+        self.search_current = 0;
+    }
+
+    pub fn jump_to_bottom(&mut self) {
+        self.follow_tail = true;
+        self.unread_while_scrolled = 0;
+        self.scroll_to_line = None;
+    }
+
+    pub fn page_scroll(&mut self, up: bool, visible_rows: usize, total_rows: usize) {
+        let step = visible_rows.saturating_sub(2).max(1);
+        if up {
+            self.follow_tail = false;
+            let current = self.scroll_to_line.unwrap_or_else(|| total_rows.saturating_sub(1));
+            self.scroll_to_line = Some(current.saturating_sub(step));
+        } else {
+            let current = self.scroll_to_line.unwrap_or_else(|| total_rows.saturating_sub(1));
+            let next = (current + step).min(total_rows.saturating_sub(1));
+            if next + 1 >= total_rows {
+                self.jump_to_bottom();
+            } else {
+                self.scroll_to_line = Some(next);
+            }
+        }
+    }
+
+    fn sync_buffer_changes(&mut self, buf: &ScreenBuffer) {
+        if buf.purged_lines() != self.last_seen_purged {
+            let delta = buf.purged_lines().saturating_sub(self.last_seen_purged) as usize;
+            if let Some(a) = &mut self.selection_anchor {
+                a.line = a.line.saturating_sub(delta);
+            }
+            if let Some(h) = &mut self.selection_head {
+                h.line = h.line.saturating_sub(delta);
+            }
+            self.last_seen_purged = buf.purged_lines();
+        }
+
+        if buf.version() != self.last_seen_version {
+            let new_len = buf.len();
+            if self.last_seen_version != 0 && !self.follow_tail && new_len > self.last_seen_lines {
+                self.unread_while_scrolled = self
+                    .unread_while_scrolled
+                    .saturating_add(new_len - self.last_seen_lines);
+            }
+            self.last_seen_lines = new_len;
+            self.last_seen_version = buf.version();
+            if self.search_open && !self.search_query.is_empty() {
+                self.search_dirty = true;
+            }
+        }
+
+        if self.search_dirty {
+            self.search_matches = buf.search(&self.search_query, self.search_case_sensitive);
+            if self.search_matches.is_empty() {
+                self.search_current = 0;
+            } else if self.search_current >= self.search_matches.len() {
+                self.search_current = self.search_matches.len() - 1;
+            }
+            self.search_dirty = false;
+        }
+    }
+}
+
+/// Render the virtualized terminal viewport inside `ui` and return any emitted actions.
+#[allow(clippy::too_many_arguments)]
+pub fn show_terminal_viewport(
+    ui: &mut Ui,
+    id_salt: &str,
+    buffer: &ScreenBuffer,
+    state: &mut TerminalViewState,
+    palette: &ThemePalette,
+    font_size: f32,
+    line_height_mult: f32,
+    raw_ansi_mode: bool,
+) -> (Vec<TerminalAction>, usize) {
+    let mut actions = Vec::new();
+    state.sync_buffer_changes(buffer);
+
+    let mono_font = FontId::monospace(font_size);
+    let bold_font = FontId::new(font_size, FontFamily::Name(MONO_BOLD_FAMILY.into()));
+    let (char_width, base_height) = ui.fonts_mut(|f| {
+        let cw = f.glyph_width(&mono_font, 'W').max(font_size * 0.56);
+        let rh = f.row_height(&mono_font).max(font_size);
+        (cw, rh)
+    });
+    let row_height = (base_height * line_height_mult).ceil();
+    let total_rows = buffer.len().max(1);
+    let outer_rect = ui.available_rect_before_wrap();
+    let visible_rows_est = ((outer_rect.height() / row_height).floor() as usize).max(1);
+    let padding_x = 12.0f32;
+    let padding_y = 8.0f32;
+
+    // Paint solid terminal background across the full central area.
+    ui.painter().rect_filled(outer_rect, 0.0, palette.terminal_bg());
+
+    // Index search matches by row for O(1) lookup during visible-row painting.
+    let mut matches_by_row: HashMap<usize, Vec<(usize, usize, bool)>> = HashMap::new();
+    if state.search_open && !state.search_matches.is_empty() {
+        for (idx, m) in state.search_matches.iter().enumerate() {
+            matches_by_row
+                .entry(m.line)
+                .or_default()
+                .push((m.col_start, m.col_end, idx == state.search_current));
+        }
+    }
+
+    let selection_range = state.ordered_selection();
+    let mut clicked_without_drag = false;
+    let mut hovered_url: Option<String> = None;
+
+    // Detect upward mouse wheel over terminal to immediately unlock follow_tail.
+    if outer_rect.contains(ui.input(|i| i.pointer.hover_pos()).unwrap_or(Pos2::ZERO)) {
+        let scroll_delta_y = ui.input(|i| i.smooth_scroll_delta.y);
+        if scroll_delta_y > 1.0 {
+            state.follow_tail = false;
+        }
+    }
+
+    let mut scroll = ScrollArea::vertical()
+        .id_salt(id_salt)
+        .auto_shrink([false, false])
+        .stick_to_bottom(state.follow_tail);
+
+    if let Some(target_row) = state.scroll_to_line.take() {
+        let target_y = (target_row as f32 * row_height - outer_rect.height() * 0.35).max(0.0);
+        scroll = scroll.vertical_scroll_offset(target_y);
+    }
+
+    let scroll_output = scroll.show_rows(ui, row_height, total_rows, |ui, row_range| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let avail_w = ui.available_width().max(200.0);
+
+        for row_idx in row_range {
+            let (rect, response) =
+                ui.allocate_exact_size(Vec2::new(avail_w, row_height), Sense::click_and_drag());
+
+            if row_idx >= buffer.len() {
+                continue;
+            }
+            let line = &buffer.lines()[row_idx];
+            let text_origin = Pos2::new(rect.min.x + padding_x, rect.min.y);
+
+            // Handle mouse selection interactions.
+            handle_row_pointer(
+                ui,
+                &response,
+                row_idx,
+                line,
+                text_origin.x,
+                char_width,
+                state,
+                &mut clicked_without_drag,
+                &mut hovered_url,
+                &mut actions,
+            );
+
+            // Paint line content: background spans, search highlights, selection, text.
+            paint_terminal_line(
+                ui,
+                rect,
+                text_origin,
+                row_idx,
+                line,
+                palette,
+                &mono_font,
+                &bold_font,
+                char_width,
+                row_height,
+                raw_ansi_mode,
+                selection_range,
+                matches_by_row.get(&row_idx),
+            );
+
+            // Context menu on right-click.
+            response.context_menu(|ui| {
+                let has_sel = state.has_selection();
+                if ui
+                    .add_enabled(has_sel, egui::Button::new("Copy   Ctrl+C"))
+                    .clicked()
+                {
+                    if let Some(txt) = state.selected_text(buffer) {
+                        actions.push(TerminalAction::CopyText(txt));
+                    }
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(has_sel, egui::Button::new("Save Selection to File..."))
+                    .clicked()
+                {
+                    if let Some(txt) = state.selected_text(buffer) {
+                        actions.push(TerminalAction::SaveSelectionToFile(txt));
+                    }
+                    ui.close();
+                }
+                if ui.button("Select All   Ctrl+A").clicked() {
+                    state.select_all(buffer);
+                    ui.close();
+                }
+                ui.separator();
+                if ui.button("Find in Output   Ctrl+F").clicked() {
+                    state.open_search();
+                    ui.close();
+                }
+                if ui.button("Clear Buffer").clicked() {
+                    state.clear_selection();
+                    actions.push(TerminalAction::ClearBuffer);
+                    ui.close();
+                }
+            });
+        }
+    });
+
+    // Determine whether scroll viewport is currently at the bottom.
+    let content_h = scroll_output.content_size.y;
+    let viewport_h = scroll_output.inner_rect.height();
+    let max_offset = (content_h - viewport_h).max(0.0);
+    let at_bottom = max_offset <= 1.0
+        || scroll_output.state.clamped_offset().y >= max_offset - row_height * 1.5;
+
+    if at_bottom && !state.follow_tail && !state.dragging {
+        state.follow_tail = true;
+        state.unread_while_scrolled = 0;
+    } else if !at_bottom
+        && state.follow_tail
+        && scroll_output.state.clamped_offset().y < max_offset - row_height * 2.0
+    {
+        state.follow_tail = false;
+    }
+
+    if hovered_url.is_some() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+
+    if clicked_without_drag && !state.search_open {
+        actions.push(TerminalAction::FocusInput);
+    }
+
+    // Floating Search Overlay (top-right inside terminal viewport).
+    if state.search_open {
+        show_search_overlay(ui, outer_rect, state, palette, padding_x, padding_y);
+    }
+
+    // Floating Scroll-Lock "Jump to bottom" pill (bottom-right when scrolled up).
+    if !state.follow_tail {
+        show_scroll_lock_pill(ui, outer_rect, state, palette);
+    }
+
+    (actions, visible_rows_est)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_row_pointer(
+    ui: &Ui,
+    response: &Response,
+    row_idx: usize,
+    line: &ScreenLine,
+    text_x: f32,
+    char_width: f32,
+    state: &mut TerminalViewState,
+    clicked_without_drag: &mut bool,
+    hovered_url: &mut Option<String>,
+    actions: &mut Vec<TerminalAction>,
+) {
+    let line_len = line.plain.chars().count();
+    let col_from_x = |x: f32| -> usize {
+        if x <= text_x {
+            0
+        } else {
+            (((x - text_x) / char_width).round() as usize).min(line_len)
+        }
+    };
+
+    if let Some(hover) = response.hover_pos() {
+        let col = col_from_x(hover.x);
+        if let Some(url) = find_url_at_col(&line.plain, col) {
+            *hovered_url = Some(url.to_string());
+        }
+    }
+
+    if response.triple_clicked() {
+        state.selection_anchor = Some(CellPos {
+            line: row_idx,
+            col: 0,
+        });
+        state.selection_head = Some(CellPos {
+            line: row_idx,
+            col: line_len,
+        });
+        state.dragging = false;
+        return;
+    }
+
+    if response.double_clicked() {
+        if let Some(pos) = response.interact_pointer_pos() {
+            let col = col_from_x(pos.x);
+            let (ws, we) = word_bounds_at(&line.plain, col);
+            state.selection_anchor = Some(CellPos {
+                line: row_idx,
+                col: ws,
+            });
+            state.selection_head = Some(CellPos {
+                line: row_idx,
+                col: we,
+            });
+            state.dragging = false;
+        }
+        return;
+    }
+
+    if response.clicked() {
+        if let Some(pos) = response.interact_pointer_pos() {
+            let col = col_from_x(pos.x);
+            let ctrl_or_plain_url = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
+            if ctrl_or_plain_url {
+                if let Some(url) = find_url_at_col(&line.plain, col) {
+                    actions.push(TerminalAction::OpenUrl(url.to_string()));
+                    return;
+                }
+            }
+            if ui.input(|i| i.modifiers.shift) && state.selection_anchor.is_some() {
+                state.selection_head = Some(CellPos { line: row_idx, col });
+            } else {
+                state.clear_selection();
+                *clicked_without_drag = true;
+            }
+        }
+    }
+
+    if response.drag_started() {
+        if let Some(pos) = response.interact_pointer_pos() {
+            let col = col_from_x(pos.x);
+            state.selection_anchor = Some(CellPos { line: row_idx, col });
+            state.selection_head = Some(CellPos { line: row_idx, col });
+            state.dragging = true;
+        }
+    }
+
+    if state.dragging {
+        if ui.input(|i| i.pointer.primary_down()) {
+            if let Some(pointer) = ui.input(|i| i.pointer.hover_pos()) {
+                if response.rect.y_range().contains(pointer.y) {
+                    let col = col_from_x(pointer.x);
+                    state.selection_head = Some(CellPos { line: row_idx, col });
+                }
+            }
+        } else {
+            state.dragging = false;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_terminal_line(
+    ui: &Ui,
+    row_rect: Rect,
+    text_origin: Pos2,
+    row_idx: usize,
+    line: &ScreenLine,
+    palette: &ThemePalette,
+    mono_font: &FontId,
+    bold_font: &FontId,
+    char_width: f32,
+    row_height: f32,
+    raw_ansi_mode: bool,
+    selection_range: Option<(CellPos, CellPos)>,
+    search_hits: Option<&Vec<(usize, usize, bool)>>,
+) {
+    let painter = ui.painter();
+
+    // 1. Paint ANSI span background fills first.
+    if !raw_ansi_mode {
+        let mut col_offset = 0usize;
+        for span in &line.spans {
+            let span_cols = span.text.chars().count();
+            let (_, bg_opt) = palette.resolve_style(span.style);
+            if let Some(bg_col) = bg_opt {
+                let x0 = text_origin.x + col_offset as f32 * char_width;
+                let x1 = x0 + span_cols as f32 * char_width;
+                let bg_rect = Rect::from_min_max(
+                    Pos2::new(x0, row_rect.min.y),
+                    Pos2::new(x1, row_rect.max.y),
+                );
+                painter.rect_filled(bg_rect, 0.0, bg_col);
+            }
+            col_offset += span_cols;
+        }
+    }
+
+    // 2. Paint search match highlights.
+    if let Some(hits) = search_hits {
+        for &(c0, c1, is_active) in hits {
+            let x0 = text_origin.x + c0 as f32 * char_width;
+            let x1 = text_origin.x + c1 as f32 * char_width;
+            let fill = if is_active {
+                ThemePalette::rgba(palette.search_active_bg)
+            } else {
+                ThemePalette::rgba(palette.search_match_bg)
+            };
+            painter.rect_filled(
+                Rect::from_min_max(
+                    Pos2::new(x0, row_rect.min.y + 1.0),
+                    Pos2::new(x1, row_rect.max.y - 1.0),
+                ),
+                CornerRadius::same(2),
+                fill,
+            );
+        }
+    }
+
+    // 3. Paint selection rectangle if this row intersects selection.
+    if let Some((start, end)) = selection_range {
+        if row_idx >= start.line && row_idx <= end.line {
+            let line_cols = line.plain.chars().count();
+            let sel_c0 = if row_idx == start.line { start.col } else { 0 };
+            let sel_c1 = if row_idx == end.line {
+                end.col
+            } else {
+                line_cols.max(1)
+            };
+            if sel_c1 > sel_c0 {
+                let x0 = text_origin.x + sel_c0 as f32 * char_width;
+                let x1 = text_origin.x + sel_c1 as f32 * char_width;
+                painter.rect_filled(
+                    Rect::from_min_max(
+                        Pos2::new(x0, row_rect.min.y),
+                        Pos2::new(x1, row_rect.max.y),
+                    ),
+                    0.0,
+                    ThemePalette::rgba(palette.selection_bg),
+                );
+            }
+        }
+    }
+
+    // 4. Build single LayoutJob for this visible row and paint text cleanly.
+    let mut job = LayoutJob::default();
+    job.wrap.max_width = f32::INFINITY;
+
+    if raw_ansi_mode {
+        let escaped = line.raw.replace('\x1b', "ESC");
+        job.append(
+            &escaped,
+            0.0,
+            TextFormat {
+                font_id: mono_font.clone(),
+                color: palette.terminal_fg(),
+                ..Default::default()
+            },
+        );
+    } else if line.spans.is_empty() {
+        return;
+    } else {
+        for span in &line.spans {
+            let (fg, _) = palette.resolve_style(span.style);
+            let font_id = if span.style.bold {
+                bold_font.clone()
+            } else {
+                mono_font.clone()
+            };
+            let underline = if span.style.underline {
+                Stroke::new(1.0, fg)
+            } else {
+                Stroke::NONE
+            };
+            job.append(
+                &span.text,
+                0.0,
+                TextFormat {
+                    font_id,
+                    color: fg,
+                    italics: span.style.italic,
+                    underline,
+                    ..Default::default()
+                },
+            );
+        }
+    }
+
+    let galley = ui.fonts_mut(|f| f.layout_job(job));
+    let y_offset = ((row_height - galley.size().y) * 0.5).max(0.0);
+    painter.galley(
+        Pos2::new(text_origin.x, row_rect.min.y + y_offset),
+        galley,
+        palette.terminal_fg(),
+    );
+}
+
+fn show_search_overlay(
+    ui: &mut Ui,
+    outer_rect: Rect,
+    state: &mut TerminalViewState,
+    palette: &ThemePalette,
+    pad_x: f32,
+    pad_y: f32,
+) {
+    let overlay_w = 360.0f32.min(outer_rect.width() - pad_x * 2.0).max(220.0);
+    let pos = Pos2::new(outer_rect.max.x - overlay_w - pad_x, outer_rect.min.y + pad_y);
+
+    egui::Area::new(Id::unique("terminal_search_overlay"))
+        .fixed_pos(pos)
+        .order(egui::Order::Foreground)
+        .show(ui.ctx(), |ui| {
+            egui::Frame::new()
+                .fill(palette.surface_bg())
+                .stroke(Stroke::new(1.0, palette.border()))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::symmetric(8, 6))
+                .show(ui, |ui| {
+                    ui.set_width(overlay_w - 16.0);
+                    ui.horizontal(|ui| {
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut state.search_query)
+                                .desired_width(160.0)
+                                .hint_text("Find in scrollback...")
+                                .font(TextStyle::Body),
+                        );
+                        if state.focus_search_next {
+                            resp.request_focus();
+                            state.focus_search_next = false;
+                        }
+                        if resp.changed() {
+                            state.search_dirty = true;
+                        }
+                        if resp.has_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
+                            state.close_search();
+                            return;
+                        }
+                        if resp.has_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                            let back = ui.input(|i| i.modifiers.matches_exact(Modifiers::SHIFT));
+                            step_search(state, back);
+                        }
+
+                        if ui
+                            .selectable_label(state.search_case_sensitive, "Aa")
+                            .on_hover_text("Match case")
+                            .clicked()
+                        {
+                            state.search_case_sensitive = !state.search_case_sensitive;
+                            state.search_dirty = true;
+                        }
+
+                        let label = if state.search_query.is_empty() {
+                            "0/0".to_string()
+                        } else if state.search_matches.is_empty() {
+                            "0/0".to_string()
+                        } else {
+                            format!("{}/{}", state.search_current + 1, state.search_matches.len())
+                        };
+                        ui.label(RichText::new(label).small().color(palette.muted_fg()));
+
+                        if ui.small_button("<").on_hover_text("Previous match").clicked() {
+                            step_search(state, true);
+                        }
+                        if ui.small_button(">").on_hover_text("Next match").clicked() {
+                            step_search(state, false);
+                        }
+                        if ui.small_button("×").on_hover_text("Close (Esc)").clicked() {
+                            state.close_search();
+                        }
+                    });
+                });
+        });
+}
+
+fn step_search(state: &mut TerminalViewState, backwards: bool) {
+    if state.search_matches.is_empty() {
+        return;
+    }
+    if backwards {
+        state.search_current = if state.search_current == 0 {
+            state.search_matches.len() - 1
+        } else {
+            state.search_current - 1
+        };
+    } else {
+        state.search_current = (state.search_current + 1) % state.search_matches.len();
+    }
+    state.follow_tail = false;
+    state.scroll_to_line = Some(state.search_matches[state.search_current].line);
+}
+
+fn show_scroll_lock_pill(
+    ui: &mut Ui,
+    outer_rect: Rect,
+    state: &mut TerminalViewState,
+    palette: &ThemePalette,
+) {
+    let label = if state.unread_while_scrolled > 0 {
+        format!("Jump to bottom ({} new lines)", state.unread_while_scrolled)
+    } else {
+        "Scrollback paused: Jump to bottom".to_string()
+    };
+
+    egui::Area::new(Id::unique("terminal_scroll_lock_pill"))
+        .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-18.0, -12.0))
+        .constrain_to(outer_rect)
+        .order(egui::Order::Foreground)
+        .show(ui.ctx(), |ui| {
+            let btn = egui::Button::new(
+                RichText::new(label)
+                    .size(12.0)
+                    .strong()
+                    .color(Color32::WHITE),
+            )
+            .fill(palette.warning().gamma_multiply(0.92))
+            .stroke(Stroke::new(1.0, palette.border()))
+            .corner_radius(CornerRadius::same(14));
+
+            if ui.add(btn).clicked() {
+                state.jump_to_bottom();
+            }
+        });
+}
+
+fn word_bounds_at(line: &str, col: usize) -> (usize, usize) {
+    let chars: Vec<char> = line.chars().collect();
+    if chars.is_empty() {
+        return (0, 0);
+    }
+    let idx = col.min(chars.len() - 1);
+    let is_word = |c: char| c.is_alphanumeric() || c == '_' || c == '-';
+    if !is_word(chars[idx]) {
+        return (idx, (idx + 1).min(chars.len()));
+    }
+    let mut start = idx;
+    while start > 0 && is_word(chars[start - 1]) {
+        start -= 1;
+    }
+    let mut end = idx + 1;
+    while end < chars.len() && is_word(chars[end]) {
+        end += 1;
+    }
+    (start, end)
+}
+
+fn find_url_at_col(line: &str, col: usize) -> Option<&str> {
+    let mut char_idx = 0usize;
+    for token in line.split_inclusive(' ') {
+        let trimmed = token.trim_end_matches(|c: char| c.is_whitespace() || matches!(c, ')' | ']' | ',' | '.'));
+        let len = trimmed.chars().count();
+        if col >= char_idx && col < char_idx + len
+            && (trimmed.starts_with("http://") || trimmed.starts_with("https://"))
+        {
+            return Some(trimmed);
+        }
+        char_idx += token.chars().count();
+    }
+    None
+}

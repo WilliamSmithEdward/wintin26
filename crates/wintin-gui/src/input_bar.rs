@@ -1,0 +1,407 @@
+//! Persistent 2026 Command Input Bar with smart prefix-filtered history,
+//! Tab completion cycling, Shift+Enter multi-line batching, password masking
+//! when the server suppresses echo, and WinTin `VK_*` key macro support.
+
+use crate::theme::ThemePalette;
+use egui::{
+    CornerRadius, FontId, Id, Key, Margin, Modifiers, RichText, Stroke, Ui, Vec2,
+};
+use wintin_core::WinTinEngine;
+
+/// Output events emitted by the command input bar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InputBarAction {
+    SubmitLines(Vec<String>),
+    TriggerMacro(String),
+    PageScrollUp,
+    PageScrollDown,
+}
+
+/// Persistent state for the bottom command bar.
+#[derive(Debug, Clone, Default)]
+pub struct InputBarState {
+    pub text: String,
+    pub request_focus: bool,
+    pub history_index: Option<usize>,
+    pub history_prefix: String,
+    pub draft_before_history: String,
+
+    // Tab completion cycling state
+    pub tab_matches: Vec<String>,
+    pub tab_index: usize,
+    pub tab_base_prefix: String,
+}
+
+impl InputBarState {
+    pub fn reset_history_nav(&mut self) {
+        self.history_index = None;
+        self.history_prefix.clear();
+        self.draft_before_history.clear();
+    }
+
+    pub fn reset_tab_cycle(&mut self) {
+        self.tab_matches.clear();
+        self.tab_index = 0;
+        self.tab_base_prefix.clear();
+    }
+
+    fn navigate_history(&mut self, engine: &WinTinEngine, older: bool) {
+        let Some(ses) = engine.active_session() else {
+            return;
+        };
+        if ses.history.is_empty() {
+            return;
+        }
+
+        if self.history_index.is_none() {
+            if !older {
+                return;
+            }
+            self.draft_before_history = self.text.clone();
+            self.history_prefix = self.text.clone();
+        }
+
+        let matching_indices: Vec<usize> = ses
+            .history
+            .iter()
+            .enumerate()
+            .filter(|(_, h)| self.history_prefix.is_empty() || h.starts_with(&self.history_prefix))
+            .map(|(idx, _)| idx)
+            .collect();
+
+        if matching_indices.is_empty() {
+            return;
+        }
+
+        if older {
+            let next_pos = match self.history_index {
+                None => Some(0),
+                Some(cur) => {
+                    let cur_pos = matching_indices.iter().position(|&i| i == cur).unwrap_or(0);
+                    if cur_pos + 1 < matching_indices.len() {
+                        Some(cur_pos + 1)
+                    } else {
+                        Some(cur_pos)
+                    }
+                }
+            };
+            if let Some(pos) = next_pos {
+                let real_idx = matching_indices[pos];
+                self.history_index = Some(real_idx);
+                self.text = ses.history[real_idx].clone();
+            }
+        } else if let Some(cur) = self.history_index {
+            let cur_pos = matching_indices.iter().position(|&i| i == cur).unwrap_or(0);
+            if cur_pos == 0 {
+                self.text = self.draft_before_history.clone();
+                self.reset_history_nav();
+            } else {
+                let real_idx = matching_indices[cur_pos - 1];
+                self.history_index = Some(real_idx);
+                self.text = ses.history[real_idx].clone();
+            }
+        }
+    }
+
+    fn apply_tab_complete(&mut self, engine: &WinTinEngine) {
+        if self.tab_matches.is_empty() {
+            let (prefix_part, word) = match self.text.rfind(' ') {
+                Some(pos) => (&self.text[..=pos], &self.text[pos + 1..]),
+                None => ("", self.text.as_str()),
+            };
+            if word.is_empty() {
+                return;
+            }
+            let candidates = engine.tab_candidates(&self.text);
+            if candidates.is_empty() {
+                return;
+            }
+            self.tab_base_prefix = prefix_part.to_string();
+            self.tab_matches = candidates;
+            self.tab_index = 0;
+        } else {
+            self.tab_index = (self.tab_index + 1) % self.tab_matches.len();
+        }
+
+        if let Some(chosen) = self.tab_matches.get(self.tab_index) {
+            self.text = format!("{}{}", self.tab_base_prefix, chosen);
+        }
+    }
+}
+
+/// Map egui `Key` to WinTin's `VK_*` alias names (`telnevw.cpp:1454-1508`).
+pub fn key_to_wintin_vk(key: Key) -> Option<&'static str> {
+    match key {
+        Key::F1 => Some("VK_F1"),
+        Key::F2 => Some("VK_F2"),
+        Key::F3 => Some("VK_F3"),
+        Key::F4 => Some("VK_F4"),
+        Key::F5 => Some("VK_F5"),
+        Key::F6 => Some("VK_F6"),
+        Key::F7 => Some("VK_F7"),
+        Key::F8 => Some("VK_F8"),
+        Key::F9 => Some("VK_F9"),
+        Key::F10 => Some("VK_F10"),
+        Key::F11 => Some("VK_F11"),
+        Key::F12 => Some("VK_F12"),
+        Key::PageUp => Some("VK_PGUP"),
+        Key::PageDown => Some("VK_PGDN"),
+        Key::Home => Some("VK_HOME"),
+        Key::End => Some("VK_END"),
+        Key::Insert => Some("VK_INSERT"),
+        _ => None,
+    }
+}
+
+/// Render the persistent bottom command input bar.
+pub fn show_input_bar(
+    ui: &mut Ui,
+    engine: &WinTinEngine,
+    state: &mut InputBarState,
+    palette: &ThemePalette,
+    font_size: f32,
+    modal_open: bool,
+) -> Vec<InputBarAction> {
+    let mut actions = Vec::new();
+    let password_mode = engine.is_password_mode();
+    let input_id = Id::unique("wintin_command_input");
+
+    // Check WinTin VK_* macros when no modal dialog is open.
+    if !modal_open {
+        let mut macro_hit: Option<&'static str> = None;
+        let mut pg_up = false;
+        let mut pg_dn = false;
+
+        ui.input(|i| {
+            for key in [
+                Key::F1,
+                Key::F2,
+                Key::F3,
+                Key::F4,
+                Key::F5,
+                Key::F6,
+                Key::F7,
+                Key::F8,
+                Key::F9,
+                Key::F10,
+                Key::F11,
+                Key::F12,
+                Key::PageUp,
+                Key::PageDown,
+            ] {
+                if i.key_pressed(key) && !i.modifiers.ctrl && !i.modifiers.alt {
+                    if let Some(vk) = key_to_wintin_vk(key) {
+                        // Faithful fix for telnevw.cpp: check user macro alias BEFORE default PgUp/PgDn!
+                        let has_macro = engine
+                            .list_aliases(engine.active_session)
+                            .search_begin(vk, wintin_core::ListMode::Alpha)
+                            .is_some();
+                        if has_macro {
+                            macro_hit = Some(vk);
+                        } else if key == Key::PageUp {
+                            pg_up = true;
+                        } else if key == Key::PageDown {
+                            pg_dn = true;
+                        }
+                    }
+                }
+            }
+        });
+
+        if let Some(vk) = macro_hit {
+            actions.push(InputBarAction::TriggerMacro(vk.to_string()));
+        } else if pg_up {
+            actions.push(InputBarAction::PageScrollUp);
+        } else if pg_dn {
+            actions.push(InputBarAction::PageScrollDown);
+        }
+    }
+
+    egui::Frame::new()
+        .fill(palette.surface_bg())
+        .stroke(Stroke::new(1.0, palette.border()))
+        .inner_margin(Margin::symmetric(10, 7))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                // Prompt indicator badge (`>` or Password Lock).
+                if password_mode {
+                    egui::Frame::new()
+                        .fill(palette.warning().gamma_multiply(0.20))
+                        .stroke(Stroke::new(1.0, palette.warning()))
+                        .corner_radius(CornerRadius::same(5))
+                        .inner_margin(Margin::symmetric(7, 3))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new("PASSWORD")
+                                    .size(11.0)
+                                    .strong()
+                                    .color(palette.warning()),
+                            );
+                        });
+                } else {
+                    let ses_badge = engine
+                        .active_session_name()
+                        .map(|n| format!("{n} >"))
+                        .unwrap_or_else(|| ">".to_string());
+                    ui.label(
+                        RichText::new(ses_badge)
+                            .font(FontId::monospace(font_size.min(14.0)))
+                            .strong()
+                            .color(palette.accent()),
+                    );
+                }
+
+                // Consume Enter/Tab/Up/Down before TextEdit when focused so there is zero focus flicker.
+                let is_focused = ui.memory(|m| m.has_focus(input_id));
+                let mut submit_now = false;
+                let mut insert_newline = false;
+                let mut move_cursor_end = false;
+
+                if is_focused && !modal_open {
+                    let (enter, shift_enter, up, down, tab, esc) = ui.input_mut(|i| {
+                        let shift = i.modifiers.shift;
+                        let shift_enter = shift && i.consume_key(Modifiers::SHIFT, Key::Enter);
+                        let enter = !shift && i.consume_key(Modifiers::NONE, Key::Enter);
+                        let up = !password_mode && i.consume_key(Modifiers::NONE, Key::ArrowUp);
+                        let down = !password_mode && i.consume_key(Modifiers::NONE, Key::ArrowDown);
+                        let tab = !password_mode && i.consume_key(Modifiers::NONE, Key::Tab);
+                        let esc = i.consume_key(Modifiers::NONE, Key::Escape);
+                        (enter, shift_enter, up, down, tab, esc)
+                    });
+
+                    if shift_enter && !password_mode {
+                        insert_newline = true;
+                    } else if enter {
+                        submit_now = true;
+                    } else if up {
+                        state.reset_tab_cycle();
+                        state.navigate_history(engine, true);
+                        move_cursor_end = true;
+                    } else if down {
+                        state.reset_tab_cycle();
+                        state.navigate_history(engine, false);
+                        move_cursor_end = true;
+                    } else if tab {
+                        state.apply_tab_complete(engine);
+                        move_cursor_end = true;
+                    } else if esc {
+                        state.text.clear();
+                        state.reset_history_nav();
+                        state.reset_tab_cycle();
+                    }
+                }
+
+                if insert_newline {
+                    state.text.push('\n');
+                    move_cursor_end = true;
+                }
+
+                let send_btn_width = 74.0;
+                let avail_w = (ui.available_width() - send_btn_width - 8.0).max(120.0);
+                let is_multiline = !password_mode && state.text.contains('\n');
+
+                let response = if is_multiline {
+                    ui.add_sized(
+                        Vec2::new(avail_w, 54.0),
+                        egui::TextEdit::multiline(&mut state.text)
+                            .id(input_id)
+                            .font(FontId::monospace(font_size.clamp(12.0, 17.0)))
+                            .desired_width(avail_w)
+                            .lock_focus(true)
+                            .hint_text("Multi-line batch (Enter to send, Shift+Enter for newline)"),
+                    )
+                } else {
+                    ui.add_sized(
+                        Vec2::new(avail_w, 28.0),
+                        egui::TextEdit::singleline(&mut state.text)
+                            .id(input_id)
+                            .password(password_mode)
+                            .font(FontId::monospace(font_size.clamp(12.0, 17.0)))
+                            .desired_width(avail_w)
+                            .lock_focus(true)
+                            .hint_text(if password_mode {
+                                "Enter password (hidden from screen & history)..."
+                            } else if engine.active_session.is_some() {
+                                "Type a command, speedwalk (3n2e), or #help (Up/Down: history, Tab: complete)"
+                            } else {
+                                "Type #ses name host port, #help, or press Ctrl+K to connect..."
+                            }),
+                    )
+                };
+
+                if response.changed() {
+                    state.reset_tab_cycle();
+                    if state.history_index.is_some() {
+                        state.history_index = None;
+                    }
+                }
+
+                if move_cursor_end {
+                    let char_len = state.text.chars().count();
+                    if let Some(mut edit_state) = egui::TextEdit::load_state(ui.ctx(), input_id) {
+                        let ccursor = egui::text::CCursor::new(char_len);
+                        edit_state
+                            .cursor
+                            .set_char_range(Some(egui::text::CCursorRange::one(ccursor)));
+                        edit_state.store(ui.ctx(), input_id);
+                    }
+                }
+
+                if state.request_focus && !modal_open {
+                    response.request_focus();
+                    state.request_focus = false;
+                }
+
+                let send_btn = egui::Button::new(
+                    RichText::new("Send")
+                        .size(12.5)
+                        .strong()
+                        .color(egui::Color32::WHITE),
+                )
+                .fill(palette.accent())
+                .corner_radius(CornerRadius::same(6))
+                .min_size(Vec2::new(66.0, 28.0));
+
+                if ui.add(send_btn).clicked() {
+                    submit_now = true;
+                    state.request_focus = true;
+                }
+
+                if submit_now {
+                    let raw = std::mem::take(&mut state.text);
+                    state.reset_history_nav();
+                    state.reset_tab_cycle();
+                    let lines: Vec<String> = if raw.is_empty() {
+                        vec![String::new()]
+                    } else {
+                        raw.lines().map(|l| l.trim_end_matches('\r').to_string()).collect()
+                    };
+                    actions.push(InputBarAction::SubmitLines(lines));
+                    state.request_focus = true;
+                }
+            });
+
+            // Subtle Tab completion suggestion strip when multiple completions are active.
+            if state.tab_matches.len() > 1 {
+                ui.add_space(3.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Tab:").small().color(palette.muted_fg()));
+                    for (idx, word) in state.tab_matches.iter().take(8).enumerate() {
+                        let selected = idx == state.tab_index;
+                        let txt = RichText::new(word).small().monospace().color(if selected {
+                            palette.accent()
+                        } else {
+                            palette.muted_fg()
+                        });
+                        if ui.selectable_label(selected, txt).clicked() {
+                            state.tab_index = idx;
+                            state.text = format!("{}{}", state.tab_base_prefix, word);
+                            state.request_focus = true;
+                        }
+                    }
+                });
+            }
+        });
+
+    actions
+}

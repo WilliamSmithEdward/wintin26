@@ -1,0 +1,16 @@
+WinTin26 Attribution and Credits
+
+Original WinTin 95 Author:
+  William Lees
+  Website: http://wintin.org/ (http://www.wintin.org)
+  Email:   william@wintin.org
+  Portions Copyright (c) William Lees 1996-2002
+
+Original TinTin / TinTin++ Authors (Public Domain, v1.64):
+  Peter Unold, Bill Reiss, David A. Wagner, Joann Ellsworth,
+  Jeremy C. Jack, and L. Kahn
+
+Note:
+  WinTin26 is a clean Rust reimplementation honoring the design, command
+  language, and spirit of WinTin 95 and TinTin++. Original WinTin 95 binary
+  and source archives are not included in this repository.
