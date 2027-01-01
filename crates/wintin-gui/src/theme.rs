@@ -212,7 +212,7 @@ impl ThemePalette {
         v.menu_corner_radius = CornerRadius::same(6);
         v.window_stroke = Stroke::new(1.0, border);
         v.selection.bg_fill = Self::rgba(self.selection_bg);
-        v.selection.stroke = Stroke::new(1.3, Color32::from_rgb(142, 146, 158));
+        v.selection.stroke = Stroke::new(2.0, Color32::from_rgb(96, 100, 112));
         v.text_cursor.stroke = Stroke::new(1.5, fg);
         v.hyperlink_color = fg;
         v.interact_cursor = Some(CursorIcon::PointingHand);
@@ -329,7 +329,7 @@ pub fn terminal_frame(palette: &ThemePalette, margin: Margin, radius: u8) -> egu
 
 pub fn input_box_frame(palette: &ThemePalette, focused: bool) -> egui::Frame {
     let stroke = if focused {
-        Stroke::new(1.3, Color32::from_rgb(142, 146, 158))
+        Stroke::new(2.0, Color32::from_rgb(96, 100, 112))
     } else {
         Stroke::new(1.0, palette.border())
     };
@@ -337,7 +337,7 @@ pub fn input_box_frame(palette: &ThemePalette, focused: bool) -> egui::Frame {
         .fill(palette.terminal_bg())
         .stroke(stroke)
         .corner_radius(CornerRadius::same(6))
-        .inner_margin(Margin::symmetric(10, 7))
+        .inner_margin(Margin::symmetric(10, 6))
 }
 
 pub fn modal_frame(palette: &ThemePalette) -> egui::Frame {

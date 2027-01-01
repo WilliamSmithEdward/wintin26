@@ -36,6 +36,9 @@ use wintin_core::{EngineEvent, ScreenBuffer, WinTinEngine, WIN_INPUT, WIN_MAIN};
 /// Maximum plain-text lines exposed via each session's UIA `Terminal output` node.
 const UIA_TRANSCRIPT_TAIL_LINES: usize = 80;
 
+/// Uniform height for the bottom command input bar (symmetric padding, zero border clipping).
+const INPUT_BAR_HEIGHT: f32 = 54.0;
+
 #[derive(Debug, Clone, Default)]
 struct UiaSessionCache {
     buffer_version: u64,
@@ -947,7 +950,7 @@ impl WinTinApp {
         self.engine.sessions[ses_idx].unread_lines = 0;
         let ses_name = self.engine.sessions[ses_idx].name.clone();
         let rect = ui.max_rect();
-        let input_h = 48.0f32;
+        let input_h = INPUT_BAR_HEIGHT;
         let term_rect = Rect::from_min_max(
             rect.min,
             Pos2::new(rect.max.x, (rect.max.y - input_h).max(rect.min.y)),
@@ -1074,7 +1077,7 @@ impl WinTinApp {
     fn show_welcome_workspace(&mut self, ui: &mut Ui) {
         let rect = ui.available_rect_before_wrap();
         let (header_rect, below_header) = paint_tab_bar_chrome(ui, rect, &self.palette);
-        let input_h = 48.0f32;
+        let input_h = INPUT_BAR_HEIGHT;
         let welcome_rect = Rect::from_min_max(
             below_header.min,
             Pos2::new(
