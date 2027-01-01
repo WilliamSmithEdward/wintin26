@@ -19,14 +19,15 @@ Dragging a detached OS window back over the main window darkens the dragged wind
 
 ## Accessible UIA Nodes (Per Session Window)
 
-Every live session viewport (both in docked split panes and in detached OS windows) exposes four deterministic UIA elements:
+Every live session viewport (both in docked split panes and in detached OS windows) exposes five deterministic UIA elements:
 
 | UIA Name (`Label`) | Role / Type | Purpose |
 |---|---|---|
 | `Command input (<session_name>)` | Text input | Send commands to `<session_name>` |
 | `Send` | Button (invisible UIA target) | Submit current command input (UIA `InvokePattern`) |
 | `Session status (<session_name>)` | Read-only value | Machine-readable state summary |
-| `Terminal output (<session_name>)` | Read-only value | Last 80 ANSI-stripped plain-text lines (newline-separated) |
+| `Terminal output (<session_name>)` | Read-only value | ANSI-stripped plain-text output matching the active query (default: last `300` lines) |
+| `Output tail lines (<session_name>)` | Text input (invisible UIA target) | Query control (`300`, `since=<seq>`, `find=...`, `regex=...`) via `SetValue` without focusing |
 
 When no session tab is open (Welcome view), the bottom input bar exposes `Command input` and `Send`.
 
@@ -35,11 +36,22 @@ When no session tab is open (Welcome view), the bottom input bar exposes `Comman
 Semicolon-separated key-value pairs exposed as the node's UIA `Value`:
 
 ```text
-session=<name>; host=<host>:<port>; connected=<bool>; password_mode=<bool>; lines=<total_lines>; unread=<count>; tick=<secs|off>; panel1=<text>; panel2=<text>; prompt=<latest_nonempty_line>
+session=<name>; host=<host>:<port>; connected=<bool>; password_mode=<bool>; ver=<u64>; seq=<u64>; mode=<mode>; lines=<total_lines>; unread=<count>; tick=<secs|off>; aliases=<n>; actions=<n>; vars=<n>; panel1=<text>; panel2=<text>; prompt=<latest_nonempty_line>
 ```
 
-Tips for fast polling:
-- Track `lines=<total_lines>` to detect new MUD output in O(1) before diffing `Terminal output (<session_name>)`.
+### Fast Delta Reads & Selective Search (`Output tail lines (<session_name>)`)
+
+Call `ValuePattern.SetValue` on `Output tail lines (<session_name>)` (no focus needed) to control what `Terminal output (<session_name>)` returns:
+
+- **Tail (default `300`)**: `"300"`, `"lines=50"`, `"tail=100"`, or `"default"` (`1..=5000` lines).
+- **Incremental delta (lowest latency)**: `"since=<seq>"` (using `seq=<u64>` from `Session status (<session_name>)`) returns **only lines appended after `<seq>`**, eliminating client-side diffing and large IPC reads.
+- **Substring search (all lines by default)**: `"find=tells you"` or with options `"find=tells you; last=500; limit=50; case=1; ctx=1"`.
+- **Regex search (all lines by default, linear-time / ReDoS-safe)**: `"regex=^\\d+H \\d+V|tells you"` or `"regex=You receive \\d+ experience; last=1000; limit=50; ctx=1"`.
+  - Search results are prefixed with their monotonic sequence number `[<seq>] <line>` in chronological order (`last=all` or omitted searches the entire scrollback buffer; `case=0` case-insensitive by default; `ctx=0..10` adds surrounding context lines).
+
+Tips for lowest-latency polling:
+- Poll `Session status (<session_name>)` first (~180 bytes) and check `ver=<u64>` / `seq=<u64>`. Skip reading `Terminal output (<session_name>)` completely when `ver` is unchanged.
+- In active loops, set `since=<last_seq>` so each read transfers only newly arrived lines.
 - Check `password_mode=true` before sending commands so credentials are never logged or misrouted.
 - Use `prompt=<latest_nonempty_line>` to read HP/Mana/Movement/Exits directly without parsing the full transcript.
 
@@ -60,11 +72,12 @@ Sent commands are echoed locally in the same frame in soft pale yellow (`RGB(242
 
 In the **Profiles** sidebar (`Ctrl+B`) and **Profiles** modal (`Ctrl+K`):
 - **Global (All MUDs)** applies to every session, defaulting to Numpad movement aliases (`VK_NUMPAD8`=`north`, `VK_NUMPAD2`=`south`, `VK_NUMPAD4`=`west`, `VK_NUMPAD6`=`east`, `VK_ADD`=`down`, `VK_SUBTRACT`=`up`).
-- **MUD Profile** holds connection info (`Name`, `Host`, `Port`) plus base `Script` and `Commands` (inherits Global) and owns its Characters.
-- **Character Profile** inherits Global and its parent MUD, adds character-specific `Script` and `Commands`, and launches the session (`Connect` / `New Window` in the modal, or `Go` / `Win` in the sidebar).
+- **MUD Profile** holds connection info (`Name`, `Host`, `Port`) plus a base `Script` (`.tin`, inherits Global) and owns its Characters.
+- **Character Profile** inherits Global and its parent MUD, auto-assigns a Windows-safe `<mud>_<character>.tin` script for new characters (with inline conflict deconfliction, never overwriting an existing character's established script on rename), and launches the session (`Connect` / `New Window` in the modal, or `Go` / `Win` in the sidebar).
+- Prompt-created, overridden, or deleted `#alias`, `#action`, `#variable`, `#highlight`, `#substitute`, `#antisubstitute`, `#gag`, and `#pathdir` definitions auto-save as a diff to that character's `.tin` file without duplicating unchanged inherited Global/MUD definitions.
 - Launching a character runs layers in order:
-  1. Global `Script` (`#read`) and `Commands`
-  2. MUD `Script` (`#read`) and `Commands` (overrides Global)
-  3. Character `Script` (`#read`) and `Commands` (overrides MUD and Global)
+  1. Global script & defaults
+  2. MUD script (overrides Global)
+  3. Character `.tin` script (overrides MUD and Global)
 
 Later `#alias`, `#action`, `#variable`, `#highlight`, and `#substitute` definitions automatically override earlier layers with the same key.

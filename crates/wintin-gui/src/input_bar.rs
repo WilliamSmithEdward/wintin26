@@ -441,10 +441,26 @@ pub fn show_input_bar(
             state.reset_history_nav();
             state.reset_tab_cycle();
         }
-    } else if !modal_open && !ui.ctx().egui_wants_keyboard_input() && !state.text.is_empty() {
-        // UIA automation path: `ValuePattern.SetValue("cmd")` without focusing, followed by Enter.
-        if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
+    } else if !modal_open && !ui.ctx().egui_wants_keyboard_input() {
+        let (enter, up, down) = ui.input_mut(|i| {
+            let enter = !state.text.is_empty() && i.consume_key(Modifiers::NONE, Key::Enter);
+            let up = !password_mode && i.consume_key(Modifiers::NONE, Key::ArrowUp);
+            let down = !password_mode && i.consume_key(Modifiers::NONE, Key::ArrowDown);
+            (enter, up, down)
+        });
+        if enter {
+            // UIA automation path: `ValuePattern.SetValue("cmd")` without focusing, followed by Enter.
             submit_now = true;
+        } else if up {
+            state.reset_tab_cycle();
+            state.navigate_history(engine, ses_idx, true);
+            move_cursor_end = true;
+            state.request_focus = true;
+        } else if down {
+            state.reset_tab_cycle();
+            state.navigate_history(engine, ses_idx, false);
+            move_cursor_end = true;
+            state.request_focus = true;
         }
     }
 
@@ -468,47 +484,83 @@ pub fn show_input_bar(
     );
 
     let font = FontId::monospace(font_size.clamp(12.5, 18.0));
+    let line_h = ui.fonts_mut(|f| f.row_height(&font)).ceil().max(18.0);
     let inner_x_pad = 10.0f32;
-    let inner_rect = box_rect.shrink2(Vec2::new(inner_x_pad, 2.0));
+    // Shift the TextEdit rect down slightly (+1.5px) to optically balance monospace
+    // descender space so cap-height/x-height sits visually dead-center inside `box_rect`.
+    let inner_rect = box_rect
+        .shrink2(Vec2::new(inner_x_pad, 2.0))
+        .translate(Vec2::new(0.0, 1.5));
     let inner_w = inner_rect.width().max(40.0);
     let inner_h = inner_rect.height().max(18.0);
     let is_multiline = !password_mode && state.text.contains('\n');
     let input_hint = if password_mode { "Password" } else { "" };
 
-    let response = ui
+    let te_output = ui
         .scope_builder(egui::UiBuilder::new().max_rect(inner_rect), |ui| {
             ui.spacing_mut().interact_size.y = 0.0;
+            // Suppress egui's built-in caret so we can paint a dead-center caret
+            // with a clean 2px breathing gap after the last character.
+            ui.visuals_mut().text_cursor.stroke = Stroke::NONE;
             if is_multiline {
-                ui.add_sized(
-                    Vec2::new(inner_w, inner_h),
-                    egui::TextEdit::multiline(&mut state.text)
-                        .id(input_id)
-                        .frame(egui::Frame::NONE)
-                        .margin(egui::Margin::ZERO)
-                        .interactive(!modal_open)
-                        .font(font)
-                        .desired_width(inner_w)
-                        .lock_focus(true)
-                        .hint_text(input_hint),
-                )
+                egui::TextEdit::multiline(&mut state.text)
+                    .id(input_id)
+                    .frame(egui::Frame::NONE)
+                    .margin(egui::Margin::ZERO)
+                    .interactive(!modal_open)
+                    .font(font)
+                    .desired_width(inner_w)
+                    .min_size(Vec2::new(inner_w, inner_h))
+                    .lock_focus(true)
+                    .hint_text(input_hint)
+                    .show(ui)
             } else {
-                ui.add_sized(
-                    Vec2::new(inner_w, inner_h),
-                    egui::TextEdit::singleline(&mut state.text)
-                        .id(input_id)
-                        .frame(egui::Frame::NONE)
-                        .margin(egui::Margin::ZERO)
-                        .interactive(!modal_open)
-                        .password(password_mode)
-                        .align(Align2::LEFT_CENTER)
-                        .font(font)
-                        .desired_width(inner_w)
-                        .lock_focus(true)
-                        .hint_text(input_hint),
-                )
+                egui::TextEdit::singleline(&mut state.text)
+                    .id(input_id)
+                    .frame(egui::Frame::NONE)
+                    .margin(egui::Margin::ZERO)
+                    .interactive(!modal_open)
+                    .password(password_mode)
+                    .align(Align2::LEFT_CENTER)
+                    .font(font)
+                    .desired_width(inner_w)
+                    .min_size(Vec2::new(inner_w, inner_h))
+                    .lock_focus(true)
+                    .hint_text(input_hint)
+                    .show(ui)
             }
         })
         .inner;
+    let response = te_output.response;
+
+    // Paint a crisp, vertically centered caret with a 2px gap at the end of the text.
+    if response.has_focus() && !modal_open {
+        let now = ui.ctx().input(|i| i.time);
+        let blink_on = ((now * 1.9) as i64) % 2 == 0 || response.changed();
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(520));
+        if blink_on {
+            if let Some(range) = te_output.cursor_range {
+                let primary = range.primary;
+                let char_len = state.text.chars().count();
+                let cursor_rect = te_output.galley.pos_from_cursor(primary);
+                let end_gap = if char_len > 0 && primary.index >= egui::text::CharIndex(char_len) {
+                    2.0
+                } else {
+                    0.0
+                };
+                let caret_x = (te_output.galley_pos.x + cursor_rect.min.x + end_gap)
+                    .clamp(box_rect.min.x + inner_x_pad, box_rect.max.x - 4.0)
+                    .round();
+                let caret_h = (line_h * 0.90).round().max(14.0);
+                let cy = box_rect.center().y;
+                let top_y = (cy - caret_h * 0.5).round();
+                ui.painter().line_segment(
+                    [Pos2::new(caret_x, top_y), Pos2::new(caret_x, top_y + caret_h)],
+                    Stroke::new(1.5, palette.terminal_fg()),
+                );
+            }
+        }
+    }
 
     // Clicking anywhere inside the padded box focuses the TextEdit cleanly.
     let box_click = ui.interact(box_rect, Id::unique((id_salt, "box_focus")), Sense::click());

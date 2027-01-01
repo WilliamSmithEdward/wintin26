@@ -15,6 +15,7 @@ pub mod mapper;
 pub mod msp;
 pub mod parser_args;
 pub mod screen;
+pub mod search;
 pub mod session;
 pub mod telnet;
 pub mod variable;

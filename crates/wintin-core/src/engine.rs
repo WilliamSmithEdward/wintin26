@@ -434,7 +434,11 @@ impl WinTinEngine {
 
         if !password_mode {
             if let Some(idx) = target_ses {
-                if !command.is_empty() && command != self.prev_command {
+                let same_as_last = self.sessions[idx]
+                    .history
+                    .front()
+                    .is_some_and(|h| h == &command);
+                if !command.is_empty() && !same_as_last {
                     command = self.sessions[idx].expand_and_record_history(&command);
                 }
             }
@@ -1334,7 +1338,7 @@ impl WinTinEngine {
                 return None;
             }
         } else if is_abrev(command, "help") {
-            self.cmd_help(arg);
+            self.cmd_help(arg, ses_idx);
         } else if is_abrev(command, "highlight") {
             self.cmd_highlight(arg, ses_idx);
         } else if is_abrev(command, "history") {
@@ -1636,7 +1640,7 @@ impl WinTinEngine {
                 .map(TinList::format_action_node)
                 .collect();
             for l in lines {
-                self.tintin_puts2(&l, None);
+                self.tintin_puts2(&l, ses_idx);
             }
         } else if right.is_empty() {
             let matches: Vec<String> = self
@@ -1651,7 +1655,7 @@ impl WinTinEngine {
                 }
             } else {
                 for l in matches {
-                    self.tintin_puts2(&l, None);
+                    self.tintin_puts2(&l, ses_idx);
                 }
             }
         } else {
@@ -1693,7 +1697,7 @@ impl WinTinEngine {
                 .map(TinList::format_node)
                 .collect();
             for l in lines {
-                self.tintin_puts2(&l, None);
+                self.tintin_puts2(&l, ses_idx);
             }
         } else if right.is_empty() {
             let matches: Vec<String> = self
@@ -1708,7 +1712,7 @@ impl WinTinEngine {
                 }
             } else {
                 for l in matches {
-                    self.tintin_puts2(&l, None);
+                    self.tintin_puts2(&l, ses_idx);
                 }
             }
         } else {
@@ -1763,7 +1767,7 @@ impl WinTinEngine {
                 .map(TinList::format_node)
                 .collect();
             for l in lines {
-                self.tintin_puts2(&l, None);
+                self.tintin_puts2(&l, ses_idx);
             }
         } else {
             self.list_antisubs_mut(ses_idx)
@@ -1807,7 +1811,7 @@ impl WinTinEngine {
                 .map(TinList::format_node)
                 .collect();
             for l in lines {
-                self.tintin_puts2(&l, None);
+                self.tintin_puts2(&l, ses_idx);
             }
         } else if right.is_empty() {
             let matches: Vec<String> = self
@@ -1822,7 +1826,7 @@ impl WinTinEngine {
                 }
             } else {
                 for l in matches {
-                    self.tintin_puts2(&l, None);
+                    self.tintin_puts2(&l, ses_idx);
                 }
             }
         } else {
@@ -1875,7 +1879,7 @@ impl WinTinEngine {
                 .map(TinList::format_node)
                 .collect();
             for l in lines {
-                self.tintin_puts2(&l, None);
+                self.tintin_puts2(&l, ses_idx);
             }
         } else if is_valid_highlight_spec(&left) {
             // Note: WinTin stores pattern in `left`, color spec in `right`.
@@ -1941,7 +1945,7 @@ impl WinTinEngine {
                 .map(TinList::format_node)
                 .collect();
             for l in lines {
-                self.tintin_puts2(&l, None);
+                self.tintin_puts2(&l, ses_idx);
             }
         } else if right.is_empty() {
             let matches: Vec<String> = self
@@ -1956,7 +1960,7 @@ impl WinTinEngine {
                 }
             } else {
                 for l in matches {
-                    self.tintin_puts2(&l, None);
+                    self.tintin_puts2(&l, ses_idx);
                 }
             }
         } else {
@@ -2451,7 +2455,7 @@ impl WinTinEngine {
                 .map(TinList::format_node)
                 .collect();
             for l in lines {
-                self.tintin_puts2(&l, None);
+                self.tintin_puts2(&l, ses_idx);
             }
         } else if right.is_empty() {
             let matches: Vec<String> = self
@@ -2466,7 +2470,7 @@ impl WinTinEngine {
                 }
             } else {
                 for l in matches {
-                    self.tintin_puts2(&l, None);
+                    self.tintin_puts2(&l, ses_idx);
                 }
             }
         } else {
@@ -2581,7 +2585,7 @@ impl WinTinEngine {
                 .map(|i| self.format_session_line(i))
                 .collect();
             for l in lines {
-                self.tintin_puts2(&l, None);
+                self.tintin_puts2(&l, ses_idx);
             }
             return ses_idx;
         }
@@ -2589,7 +2593,7 @@ impl WinTinEngine {
         if right.is_empty() {
             if let Some(i) = self.find_session_index(&left) {
                 let line = self.format_session_line(i);
-                self.tintin_puts2(&line, None);
+                self.tintin_puts2(&line, ses_idx);
             } else {
                 self.tintin_puts("#THAT SESSION IS NOT DEFINED.", ses_idx);
             }
@@ -2900,13 +2904,13 @@ impl WinTinEngine {
             return;
         };
         let Ok(content) = fs::read_to_string(&filename) else {
-            self.tintin_puts("ERROR: No file exists under that name.", None);
+            self.tintin_puts("ERROR: No file exists under that name.", ses_idx);
             return;
         };
         for line in content.lines() {
             self.write_line_mud(line.trim_end_matches('\r'), i);
         }
-        self.tintin_puts("File read - Success.", None);
+        self.tintin_puts("File read - Success.", ses_idx);
     }
 
     fn cmd_tablist(&mut self) {
@@ -3330,10 +3334,10 @@ impl WinTinEngine {
         );
     }
 
-    fn cmd_help(&mut self, arg: &str) {
+    fn cmd_help(&mut self, arg: &str, ses_idx: Option<usize>) {
         let (topic, _) = self.get_braced_arg(arg, true);
         for line in lookup_help(&topic) {
-            self.tintin_puts2(&line, None);
+            self.tintin_puts2(&line, ses_idx);
         }
     }
 

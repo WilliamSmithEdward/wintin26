@@ -206,9 +206,19 @@ fn gui_dock_five_way_splitting_stacking_and_profiles_modal() {
     harness.run_steps(2);
     assert!(!harness.state().sidebar.show_profiles_modal);
 
-    // Stack Lucia back with Payne via Center drop!
+    // Pressing Escape during a tab drag or detached-window drag cancels cleanly
+    // without popping out or leaving stuck drag/drop state.
     let lucia_leaf = harness.state().dock.focused_leaf;
-    let _ = (id1, lucia_leaf);
+    harness.state_mut().dock.dragging_tab = Some((lucia_leaf, TabId::Session(id2)));
+    harness.state_mut().detached_drag = Some((id2, egui::Pos2::new(200.0, 200.0), true));
+    harness.state_mut().detached_drop_target = Some((leaf, DropZone::Right));
+    harness.key_press(Key::Escape);
+    harness.run_steps(2);
+    assert!(harness.state().dock.dragging_tab.is_none());
+    assert!(harness.state().detached_drag.is_none());
+    assert!(harness.state().detached_drop_target.is_none());
+    assert!(!harness.state().detached_sessions.contains(&id2));
+    let _ = id1;
 
     drop(harness);
     let _ = stop_tx.send(());
@@ -253,12 +263,25 @@ fn gui_uia_automation_submission_profile_inheritance_and_session_isolation() {
     app.sync_dock_tabs();
 
     app.engine.submit_input_for_session(Some("lucia"), "cast cure");
+    app.engine
+        .submit_input_for_session(Some("lucia"), "#alias bl {c 'bless'}");
+    app.engine.submit_input_for_session(Some("lucia"), "#al");
     assert_eq!(app.engine.active_session_name(), Some("payne"));
 
     let lucia = &app.engine.sessions[app.engine.find_session_index("lucia").unwrap()];
     let payne = &app.engine.sessions[app.engine.find_session_index("payne").unwrap()];
     assert!(lucia.buffer.lines().iter().any(|l| l.plain == "cast cure"));
+    assert!(lucia
+        .buffer
+        .lines()
+        .iter()
+        .any(|l| l.plain.contains("{bl}={c 'bless'}")));
     assert!(!payne.buffer.lines().iter().any(|l| l.plain == "cast cure"));
+    assert!(!payne
+        .buffer
+        .lines()
+        .iter()
+        .any(|l| l.plain.contains("{bl}={c 'bless'}")));
 
     let payne_id = payne.id;
     let leaf_id = app.dock.focused_leaf;
@@ -292,6 +315,103 @@ fn gui_uia_automation_submission_profile_inheritance_and_session_isolation() {
     let payne_after = &harness.state().engine.sessions
         [harness.state().engine.find_session_index("payne").unwrap()];
     assert!(payne_after.buffer.lines().iter().any(|l| l.plain == "look"));
+
+    // Verify configurable UIA tail lines (default 300), incremental `since=<seq>` delta reads,
+    // selective `find=` / `regex=` search (all lines & `last=X`), and `ver=`/`seq=`/`mode=` status fields.
+    for n in 1..=20 {
+        harness
+            .state_mut()
+            .engine
+            .feed_mud_text("payne", &format!("room line {n}\r\n"));
+    }
+    harness.run_steps(2);
+    let status_val = harness
+        .get_by_label("Session status (payne)")
+        .value()
+        .unwrap_or_default()
+        .to_string();
+    assert!(status_val.contains("mode=tail:300;"), "status_val={status_val}");
+    assert!(status_val.contains("ver="), "status_val={status_val}");
+    assert!(status_val.contains("seq="), "status_val={status_val}");
+    assert!(status_val.contains("aliases="), "status_val={status_val}");
+
+    let tail_id = egui::Id::unique((salt.as_str(), "uia_tail_lines"));
+    let set_query = |h: &mut Harness<'_, WinTinApp>, q: &str| {
+        h.input_mut()
+            .events
+            .push(egui::Event::AccessKitActionRequest(
+                egui::accesskit::ActionRequest {
+                    action: egui::accesskit::Action::SetValue,
+                    target_tree: egui::accesskit::TreeId::ROOT,
+                    target_node: tail_id.accesskit_id(),
+                    data: Some(egui::accesskit::ActionData::Value(q.into())),
+                },
+            ));
+        h.run_steps(2);
+    };
+
+    // 1. Tail mode: last 5 lines
+    set_query(&mut harness, "5");
+    let status_after = harness
+        .get_by_label("Session status (payne)")
+        .value()
+        .unwrap_or_default()
+        .to_string();
+    assert!(status_after.contains("mode=tail:5;"), "status_after={status_after}");
+    let out_after = harness
+        .get_by_label("Terminal output (payne)")
+        .value()
+        .unwrap_or_default()
+        .to_string();
+    assert_eq!(out_after.split('\n').count(), 5, "out_after={out_after}");
+    assert!(out_after.contains("room line 20"));
+    assert!(!out_after.contains("room line 1\n"));
+
+    // 2. Incremental delta mode (`since=<seq>`): only newly appended lines returned
+    let cur_seq = {
+        let ses = &harness.state().engine.sessions
+            [harness.state().engine.find_session_index("payne").unwrap()];
+        wintin_core::search::effective_seq(&ses.buffer)
+    };
+    set_query(&mut harness, &format!("since={cur_seq}"));
+    harness
+        .state_mut()
+        .engine
+        .feed_mud_text("payne", "A goblin tells you 'hello'\r\n");
+    harness.run_steps(2);
+    let delta_out = harness
+        .get_by_label("Terminal output (payne)")
+        .value()
+        .unwrap_or_default()
+        .to_string();
+    assert!(delta_out.contains("A goblin tells you 'hello'"), "delta_out={delta_out}");
+    assert!(!delta_out.contains("room line 20"), "delta_out={delta_out}");
+
+    // 3. Selective regex search across all lines (`regex=`) and scoped (`last=`)
+    set_query(&mut harness, "regex=room line (18|20)$|tells you");
+    let regex_out = harness
+        .get_by_label("Terminal output (payne)")
+        .value()
+        .unwrap_or_default()
+        .to_string();
+    assert!(regex_out.contains("room line 18"), "regex_out={regex_out}");
+    assert!(regex_out.contains("room line 20"), "regex_out={regex_out}");
+    assert!(regex_out.contains("A goblin tells you 'hello'"), "regex_out={regex_out}");
+    assert!(!regex_out.contains("room line 19"), "regex_out={regex_out}");
+
+    // Scoped substring search (`find=...; last=3`) excludes older lines
+    set_query(&mut harness, "find=room line; last=3");
+    let find_out = harness
+        .get_by_label("Terminal output (payne)")
+        .value()
+        .unwrap_or_default()
+        .to_string();
+    assert!(!find_out.contains("room line 1\n"), "find_out={find_out}");
+    assert!(find_out.contains("room line 20"), "find_out={find_out}");
+
+    // ReDoS safety sanity check on pathological pattern
+    let re = wintin_core::search::MiniRegex::compile("(a+)+b", false).unwrap();
+    assert!(!re.is_match(&"a".repeat(40)));
 }
 
 #[test]
@@ -315,11 +435,25 @@ fn gui_charcoal_visuals_are_consistent_and_buttons_never_expand() {
         assert_eq!(state.corner_radius, egui::CornerRadius::same(5));
         assert_eq!(state.bg_stroke.width, 1.0);
     }
-    // Unified highlight border color shared across hover, active, dividers, and focus rings.
+    // Unified highlight border color shared across hover, active, and dividers.
     assert_eq!(vis.widgets.hovered.bg_stroke.color, pal.highlight_border());
-    assert_eq!(vis.widgets.hovered.fg_stroke.color, pal.highlight_border());
     assert_eq!(vis.widgets.active.bg_stroke.color, pal.highlight_border());
-    assert_eq!(vis.selection.stroke.color, pal.highlight_border());
+    // Selected text (TextEdit selection and selectable_label) stays high-contrast.
+    assert_eq!(vis.selection.stroke.color, pal.terminal_fg());
+    // High-contrast foreground text on inactive, hovered, active, and selected widgets (never dark-on-dark).
+    for (name, fg, bg) in [
+        ("inactive", vis.widgets.inactive.fg_stroke.color, vis.widgets.inactive.bg_fill),
+        ("hovered", vis.widgets.hovered.fg_stroke.color, vis.widgets.hovered.bg_fill),
+        ("active", vis.widgets.active.fg_stroke.color, vis.widgets.active.bg_fill),
+        ("selection", vis.selection.stroke.color, vis.selection.bg_fill),
+    ] {
+        let fg_lum = (fg.r() as i32 + fg.g() as i32 + fg.b() as i32) / 3;
+        let bg_lum = (bg.r() as i32 + bg.g() as i32 + bg.b() as i32) / 3;
+        assert!(
+            fg_lum - bg_lum >= 150,
+            "{name} text contrast too low: fg={fg:?} bg={bg:?}"
+        );
+    }
     // Unified hover/active fills from ThemePalette.
     assert_eq!(vis.widgets.hovered.bg_fill, pal.hover_bg());
     assert_eq!(vis.widgets.active.bg_fill, pal.active_bg());
@@ -610,11 +744,25 @@ fn dry_and_uia_architecture_invariants() {
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
-    // 4. DockState 5-way drop & collapse invariants:
+    // 4. DockState 5-way drop, tab reordering & collapse invariants:
     let mut dock = DockState::default();
     dock.open_or_focus(TabId::Session(1));
     dock.open_or_focus(TabId::Session(2));
+    dock.open_or_focus(TabId::Session(3));
     let root_leaf = dock.focused_leaf;
+    // Reorder Session(3) to index 0: [3, 1, 2]
+    dock.move_tab_to_index(root_leaf, TabId::Session(3), root_leaf, 0);
+    assert_eq!(
+        dock.all_tabs(),
+        vec![TabId::Session(3), TabId::Session(1), TabId::Session(2)]
+    );
+    // Reorder Session(3) past Session(1): [1, 3, 2]
+    dock.move_tab_to_index(root_leaf, TabId::Session(3), root_leaf, 2);
+    assert_eq!(
+        dock.all_tabs(),
+        vec![TabId::Session(1), TabId::Session(3), TabId::Session(2)]
+    );
+    dock.remove_tab(&TabId::Session(3));
 
     // Horizontal split (Right)
     dock.drop_tab(root_leaf, TabId::Session(2), root_leaf, DropZone::Right);

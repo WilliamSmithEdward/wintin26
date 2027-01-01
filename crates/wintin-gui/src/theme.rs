@@ -245,7 +245,7 @@ impl ThemePalette {
         v.menu_corner_radius = CornerRadius::same(6);
         v.window_stroke = Stroke::new(1.0, border);
         v.selection.bg_fill = hover_bg;
-        v.selection.stroke = Stroke::new(2.0, highlight);
+        v.selection.stroke = Stroke::new(1.0, fg);
         v.text_cursor.stroke = Stroke::new(1.5, fg);
         v.hyperlink_color = fg;
         v.interact_cursor = Some(CursorIcon::PointingHand);
@@ -267,7 +267,7 @@ impl ThemePalette {
         v.widgets.hovered.bg_fill = hover_bg;
         v.widgets.hovered.weak_bg_fill = elevated;
         v.widgets.hovered.bg_stroke = Stroke::new(1.0, highlight);
-        v.widgets.hovered.fg_stroke = Stroke::new(1.0, highlight);
+        v.widgets.hovered.fg_stroke = Stroke::new(1.0, fg);
         v.widgets.hovered.corner_radius = CornerRadius::same(5);
         v.widgets.hovered.expansion = 0.0;
 
@@ -460,9 +460,9 @@ pub fn paint_resize_grip(
     palette: &ThemePalette,
 ) {
     let pill_size = if vertical_divider {
-        Vec2::new(6.0, 28.0)
+        Vec2::new(7.0, 29.0)
     } else {
-        Vec2::new(28.0, 6.0)
+        Vec2::new(29.0, 7.0)
     };
     let pill_rect = Rect::from_center_size(center, pill_size);
     let bg = if active {
