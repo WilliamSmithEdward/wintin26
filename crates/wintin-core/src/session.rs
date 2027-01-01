@@ -71,6 +71,9 @@ pub struct Session {
 
     /// Partial line buffered across TCP chunks when no newline or prompt signal arrived yet.
     pub partial_line: String,
+    /// True when the last flushed MUD chunk ended with an unterminated prompt (e.g. `Exits:NEU> `),
+    /// so subsequent server output without a leading newline drops down to a fresh line.
+    pub prompt_unterminated: bool,
     /// Per-session current display column for word-wrapping (fixes static `length` bug in `MAIN.C`).
     pub wrap_col: usize,
     /// Whether this session is inside an ANSI escape sequence during streaming wrap.
@@ -132,6 +135,7 @@ impl Session {
             pathdirs: common.pathdirs.copy_sorted(ListMode::Alpha),
             history: VecDeque::with_capacity(HISTORY_SIZE),
             partial_line: String::new(),
+            prompt_unterminated: false,
             wrap_col: 0,
             in_ansi: false,
             telnet: TelnetCodec::default(),

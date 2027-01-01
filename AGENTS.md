@@ -14,7 +14,7 @@ When developing or modifying any GUI feature in WinTin26, always keep Cubit's ab
 
 - **Palette**: Single matte charcoal UI with crisp white/grey text and accents; reserve vibrant color for MUD ANSI output (and pale yellow for local command echo). All UI colors must come from `ThemePalette` in `crates/wintin-gui/src/theme.rs` (zero `Color32::` literals outside `theme.rs`).
 - **Less is more**: Avoid superfluous helper text, tutorial hints, redundant toolbar buttons, and duplicate styling code.
-- **DRY**: Reuse shared frame, button (at most 2 styles: `theme::button` and `theme::compact_button` with `expansion = 0.0`), and text input (`theme::text_input` / `theme::text_area`) builders from `crates/wintin-gui/src/theme.rs`, and keep all palette, contrast (`>= 150` luminance delta across inactive/hovered/active/selection states), and DRY invariants locked in `crates/wintin-gui/tests/gui_tests.rs`.
+- **DRY**: Reuse shared frame, button (at most 2 styles: `theme::button` and `theme::compact_button` with `expansion = 0.0`), and text input (`theme::text_input`) builders from `crates/wintin-gui/src/theme.rs`, and keep all palette, contrast (`>= 150` luminance delta across inactive/hovered/active/selection states), and DRY invariants locked in `crates/wintin-gui/tests/gui_tests.rs`.
 - **Matched monospace fonts**: Always pair Regular and Bold from the same font family so ANSI bold spans never shift baseline or cell width.
 
 ## Build Workflow

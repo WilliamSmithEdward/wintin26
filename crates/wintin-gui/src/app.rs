@@ -32,7 +32,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use wintin_core::files::format_session_diff_file;
 use wintin_core::msp::{resolve_safe_sound_path, MspAction};
 use wintin_core::search::{effective_seq, UiaOutputQuery, UIA_DEFAULT_TAIL_LINES};
@@ -136,7 +136,6 @@ pub struct WinTinApp {
     pub headless_mode: bool,
     pub quit_requested: bool,
 
-    status_toast: Option<(String, Instant)>,
     last_visible_rows: usize,
     last_style_key: Option<(ThemePalette, u32, u32)>,
     fonts_initialized: bool,
@@ -227,7 +226,6 @@ impl WinTinApp {
             persist_settings,
             headless_mode: false,
             quit_requested: false,
-            status_toast: None,
             last_visible_rows: 30,
             last_style_key: None,
             fonts_initialized: false,
@@ -389,9 +387,7 @@ impl WinTinApp {
 
         for msg in incoming {
             match msg {
-                NetMessage::Connected { session_name } => {
-                    self.set_toast(format!("Connected: {session_name}"));
-                }
+                NetMessage::Connected { .. } => {}
                 NetMessage::Data {
                     session_name,
                     bytes,
@@ -459,7 +455,6 @@ impl WinTinApp {
                     ) {
                         Ok(transport) => {
                             self.transports.insert(session_name.clone(), transport);
-                            self.set_toast(format!("Connected: {host}:{port}"));
                         }
                         Err(err) => {
                             self.engine.handle_session_closed(
@@ -511,13 +506,10 @@ impl WinTinApp {
                     MspAction::DebugEcho(_) => {}
                 },
                 EngineEvent::PanelText { .. } => {}
-                EngineEvent::SplitModeChanged(on) => {
-                    self.set_toast(if on { "Split on" } else { "Split off" });
-                }
-                EngineEvent::WindowOpened { id, title } => {
+                EngineEvent::SplitModeChanged(_) => {}
+                EngineEvent::WindowOpened { id, .. } => {
                     if id >= 1 && id <= 9 {
                         self.dock.add_background_tab(TabId::ChildWindow(id));
-                        self.set_toast(format!("Window {id}: {title}"));
                     }
                 }
                 EngineEvent::QuitRequested => {
@@ -526,10 +518,6 @@ impl WinTinApp {
                 EngineEvent::ShowSmartClient => {}
             }
         }
-    }
-
-    pub fn set_toast(&mut self, msg: impl Into<String>) {
-        self.status_toast = Some((msg.into(), Instant::now()));
     }
 
     /// Launch a resolved `Global -> MUD -> Character` profile.
@@ -700,12 +688,6 @@ impl WinTinApp {
         self.sync_visuals(&ctx);
         self.poll_background();
         self.handle_global_shortcuts(&ctx);
-
-        if let Some((_, ts)) = &self.status_toast {
-            if ts.elapsed() > Duration::from_secs(4) {
-                self.status_toast = None;
-            }
-        }
 
         // 1. Optional Split Input Log strip when `#split` is active
         if self.engine.splitting {
@@ -1278,6 +1260,7 @@ impl WinTinApp {
                 .session_input_states
                 .remove(&ses_id)
                 .unwrap_or_default();
+            let is_primary_pane = is_popout || self.focused_session_id() == Some(ses_id);
             let input_actions = show_input_bar(
                 ui,
                 &self.engine,
@@ -1287,6 +1270,7 @@ impl WinTinApp {
                 &self.palette,
                 self.settings.font_size,
                 self.sidebar.show_profiles_modal,
+                is_primary_pane,
             );
             self.session_input_states.insert(ses_id, input_state);
             if !input_actions.is_empty() {
@@ -1470,6 +1454,7 @@ impl WinTinApp {
                 &self.palette,
                 self.settings.font_size,
                 self.sidebar.show_profiles_modal,
+                true,
             );
             self.input_state = input_state;
             self.handle_input_actions(None, None, input_actions);
@@ -1763,7 +1748,6 @@ impl WinTinApp {
             match act {
                 TerminalAction::CopyText(txt) => {
                     ctx.copy_text(txt);
-                    self.set_toast("Copied");
                 }
                 TerminalAction::SaveSelectionToFile(txt) => {
                     if let Some(path) = rfd::FileDialog::new()
@@ -1771,9 +1755,7 @@ impl WinTinApp {
                         .set_file_name("selection.txt")
                         .save_file()
                     {
-                        if std::fs::write(&path, txt).is_ok() {
-                            self.set_toast(format!("Saved: {}", path.display()));
-                        }
+                        let _ = std::fs::write(&path, txt);
                     }
                 }
                 TerminalAction::ClearBuffer => {
@@ -1782,7 +1764,6 @@ impl WinTinApp {
                     } else {
                         self.engine.windows[win_id].buffer.clear();
                     }
-                    self.set_toast("Cleared");
                 }
                 TerminalAction::FocusInput => {
                     if let Some(idx) = ses_idx.filter(|&i| i < self.engine.sessions.len()) {
@@ -1796,8 +1777,7 @@ impl WinTinApp {
                     }
                 }
                 TerminalAction::OpenUrl(url) => {
-                    ctx.copy_text(url.clone());
-                    self.set_toast(format!("Copied URL: {url}"));
+                    ctx.copy_text(url);
                 }
                 TerminalAction::MatchMainWindowSize => {
                     if let Some(sz) = self
@@ -1861,7 +1841,6 @@ impl WinTinApp {
         let mut toggle_sidebar = false;
         let mut open_profiles = false;
         let mut open_search = false;
-        let mut copy_sel = false;
         let mut select_all = false;
         let mut zoom_delta: f32 = 0.0;
         let mut zoom_reset = false;
@@ -1889,9 +1868,6 @@ impl WinTinApp {
             if i.consume_key(Modifiers::COMMAND, Key::Num0) {
                 zoom_reset = true;
             }
-            if !any_text_focused && i.consume_key(Modifiers::COMMAND, Key::C) {
-                copy_sel = true;
-            }
             if !any_text_focused && i.consume_key(Modifiers::COMMAND, Key::A) {
                 select_all = true;
             }
@@ -1915,20 +1891,6 @@ impl WinTinApp {
                     .entry(id)
                     .or_default()
                     .open_search();
-            }
-        }
-        if copy_sel {
-            if let Some(id) = self.focused_session_id() {
-                if let Some(idx) = self.engine.find_session_by_id(id) {
-                    if let Some(txt) = self
-                        .session_terminal_states
-                        .get(&id)
-                        .and_then(|st| st.selected_text(&self.engine.sessions[idx].buffer))
-                    {
-                        ctx.copy_text(txt);
-                        self.set_toast("Copied");
-                    }
-                }
             }
         }
         if select_all {

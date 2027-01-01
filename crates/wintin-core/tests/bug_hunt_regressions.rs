@@ -146,3 +146,102 @@ fn regression_self_deleting_action_stops_safely() {
         .collect();
     assert_eq!(sent, vec!["say fired_once"]);
 }
+
+#[test]
+fn regression_unterminated_prompt_drops_subsequent_mud_output_to_new_line() {
+    let mut e = WinTinEngine::new();
+    e.create_local_session("mud", "localhost", 4000).unwrap();
+
+    // Packet 1: unterminated combat prompt ending with `Exits:NEU> `
+    e.feed_mud_bytes(
+        "mud",
+        b"287H 131V 83848X 80.00% 2025C [Payne:V.Good] T:60 Exits:NEU> ",
+    );
+    // Packet 2: combat output arrives without a leading CRLF
+    e.feed_mud_bytes(
+        "mud",
+        b"Your precision thrust connects, leaving a master archer wounded.\r\n",
+    );
+
+    let ses = &e.sessions[e.find_session_index("mud").unwrap()];
+    let lines: Vec<&str> = ses
+        .buffer
+        .lines()
+        .iter()
+        .map(|l| l.plain.as_str())
+        .filter(|s| !s.is_empty())
+        .collect();
+    assert_eq!(
+        lines.len(),
+        2,
+        "combat line must drop down to a new line after NEU>, got: {lines:?}"
+    );
+    assert!(lines[0].ends_with("Exits:NEU> "));
+    assert!(lines[1].starts_with("Your precision thrust connects"));
+}
+
+#[test]
+fn regression_triggered_action_echoes_in_pale_orange_after_trigger_line() {
+    let mut e = WinTinEngine::new();
+    e.create_local_session("mud", "localhost", 4000).unwrap();
+    e.submit_input("#action {You are hungry.} {eat bread}");
+    e.drain_events();
+
+    e.feed_mud_text("mud", "You are hungry.\r\n52H 109V Exits:N> ");
+    let ses = &e.sessions[e.find_session_index("mud").unwrap()];
+    let non_empty: Vec<(&str, &str)> = ses
+        .buffer
+        .lines()
+        .iter()
+        .filter(|l| !l.plain.is_empty())
+        .map(|l| (l.plain.as_str(), l.raw.as_str()))
+        .collect();
+    let hunger_pos = non_empty
+        .iter()
+        .position(|(p, _)| *p == "You are hungry.")
+        .expect("triggering line present");
+    let (echo_plain, echo_raw) = non_empty[hunger_pos + 1];
+    assert_eq!(echo_plain, "eat bread");
+    assert!(
+        echo_raw.contains("\x1b[38;2;245;190;142m"),
+        "expected pale orange ANSI echo, got: {echo_raw:?}"
+    );
+
+    // Silent internal triggers (`#var`, `#if` false branch, `#panel`) must NOT spam pale orange lines.
+    e.submit_input("#action {^%0H %1V} {#var last_hp %0; #if {%0 < 10} {flee}}");
+    e.drain_events();
+    let lines_before = e.sessions[e.find_session_index("mud").unwrap()]
+        .buffer
+        .len();
+    e.feed_mud_text("mud", "200H 100V Exits:N> ");
+    let ses = &e.sessions[e.find_session_index("mud").unwrap()];
+    assert!(
+        !ses.buffer
+            .lines()
+            .iter()
+            .skip(lines_before)
+            .any(|l| l.raw.contains("\x1b[38;2;245;190;142m")),
+        "silent internal/false-branch action must not emit pale-orange echo into terminal"
+    );
+}
+
+#[test]
+fn regression_session_died_notice_never_pollutes_other_session_buffer() {
+    let mut e = WinTinEngine::new();
+    e.create_local_session("Payne", "localhost", 4000).unwrap();
+    e.create_local_session("Ceralicia", "localhost", 4000)
+        .unwrap();
+    e.feed_mud_text("Payne", "Make a choice: ");
+
+    e.handle_session_closed("Ceralicia", Some("Remote host closed the connection."));
+
+    let payne = &e.sessions[e.find_session_index("Payne").unwrap()];
+    assert!(
+        !payne
+            .buffer
+            .lines()
+            .iter()
+            .any(|l| l.plain.contains("DIED") || l.plain.contains("ACTIVATED")),
+        "other session's window must never receive Ceralicia's DIED/ACTIVATED notice"
+    );
+}

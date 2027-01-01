@@ -8,16 +8,6 @@ use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 
-/// Available terminal font choices exposed in Settings.
-pub const FONT_CHOICES: &[&str] = &[
-    "Auto",
-    "Consolas",
-    "Cascadia Mono",
-    "Lucida Console",
-    "Courier New",
-    "Built-in",
-];
-
 /// Custom font family name for bold monospace spans.
 pub const MONO_BOLD_FAMILY: &str = "MonoBold";
 

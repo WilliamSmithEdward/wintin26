@@ -5,7 +5,7 @@
 //! Fixes original WinTin bugs including unsigned `Current < 0` underflow,
 //! O(N) pointer-array shifting on purge, and broken ANSI `FormatAnsi` output.
 
-use crate::ansi::{parse_ansi_spans, strip_ansi, ColorState, StyledSpan};
+use crate::ansi::{parse_ansi_spans, ColorState, StyledSpan};
 use crate::config::DEFAULT_BUFFER_SIZE;
 use std::collections::VecDeque;
 
@@ -25,36 +25,25 @@ pub struct ScreenLine {
 }
 
 impl ScreenLine {
+    fn plain_from_spans(spans: &[StyledSpan], out: &mut String) {
+        out.clear();
+        let total: usize = spans.iter().map(|s| s.text.len()).sum();
+        out.reserve(total);
+        for span in spans {
+            out.push_str(&span.text);
+        }
+    }
+
     fn from_raw(raw: String, start_style: ColorState) -> Self {
-        if !raw.as_bytes().contains(&0x1b) {
-            let spans = if raw.is_empty() {
-                Vec::new()
-            } else {
-                vec![StyledSpan {
-                    text: raw.clone(),
-                    style: start_style,
-                }]
-            };
-            let plain = raw.clone();
-            return Self {
-                raw,
-                plain,
-                spans,
-                start_style,
-                end_style: start_style,
-            };
-        }
-        let mut cur = start_style;
-        let mut prev = start_style;
-        let spans = parse_ansi_spans(&raw, &mut cur, &mut prev);
-        let plain = strip_ansi(&raw);
-        Self {
+        let mut line = Self {
             raw,
-            plain,
-            spans,
+            plain: String::new(),
+            spans: Vec::new(),
             start_style,
-            end_style: cur,
-        }
+            end_style: start_style,
+        };
+        line.rebuild();
+        line
     }
 
     fn rebuild(&mut self) {
@@ -74,7 +63,7 @@ impl ScreenLine {
         let mut cur = self.start_style;
         let mut prev = self.start_style;
         self.spans = parse_ansi_spans(&self.raw, &mut cur, &mut prev);
-        self.plain = strip_ansi(&self.raw);
+        Self::plain_from_spans(&self.spans, &mut self.plain);
         self.end_style = cur;
     }
 }
@@ -351,8 +340,9 @@ impl ScreenBuffer {
                     chunk_start = i;
                 }
                 _ => {
-                    let ch = text[i..].chars().next().unwrap();
-                    i += ch.len_utf8();
+                    // Safe for UTF-8: '\r', '\n', and 0x08 are ASCII (< 0x80) and never
+                    // appear inside multi-byte UTF-8 continuation bytes (0x80..=0xBF).
+                    i += 1;
                 }
             }
         }

@@ -15,14 +15,6 @@ pub fn trim_spaces(s: &str) -> &str {
     s.trim_matches(' ')
 }
 
-/// Extract the first comma-separated list element from `s` (`VARIABLE.c::element`).
-pub fn first_list_element(s: &str) -> &str {
-    let s = s.strip_prefix(',').unwrap_or(s);
-    let s = s.trim_start_matches(' ');
-    let end = s.find(',').unwrap_or(s.len());
-    s[..end].trim_end_matches(' ')
-}
-
 /// Split a WinTin comma-separated list variable into trimmed elements.
 pub fn split_list_elements(s: &str) -> Vec<String> {
     if s.trim().is_empty() {

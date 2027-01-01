@@ -8,7 +8,7 @@ use crate::action::{
     apply_captures, bind_alias_args, check_one_action_with_pattern, substitute_vars,
     substitute_vars_cow, test_action_pattern, ActionVars,
 };
-use crate::ansi::{split_window_switches, strip_ansi_cow};
+use crate::ansi::{has_window_switch, split_window_switches, strip_ansi_cow};
 use crate::config::{
     EngineConfig, MessageCategory, MAX_BPP_LINES, MAX_PARSE_DEPTH, MAX_PATH_LENGTH,
     PROMPT_FOR_PW_TEXT, VERSION_NUM,
@@ -67,6 +67,13 @@ impl OutputWindow {
         }
     }
 }
+
+/// Soft pale yellow ANSI SGR for locally echoed user commands.
+const USER_INPUT_ECHO_ANSI: &str = "\x1b[38;2;242;229;168m";
+/// Soft pale orange ANSI SGR for commands sent by triggered `#action` rules.
+const ACTION_ECHO_ANSI: &str = "\x1b[38;2;245;190;142m";
+/// WinTin revert-to-previous-color SGR sequence.
+const ECHO_RESET_ANSI: &str = "\x1b[99m";
 
 /// Side-effect events emitted by `WinTinEngine` for the host/GUI/network layer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -147,6 +154,10 @@ pub struct WinTinEngine {
     pub prev_command: String,
 
     action_vars: ActionVars,
+    in_mud_line: bool,
+    in_action_depth: usize,
+    action_echo_ses_id: Option<u64>,
+    pending_action_echoes: Vec<String>,
     return_flag: bool,
     parse_depth: usize,
     counters: LoadCounters,
@@ -193,6 +204,10 @@ impl WinTinEngine {
             puts_echoing: true,
             prev_command: String::new(),
             action_vars: ActionVars::default(),
+            in_mud_line: false,
+            in_action_depth: 0,
+            action_echo_ses_id: None,
+            pending_action_echoes: Vec::new(),
             return_flag: true,
             parse_depth: 0,
             counters: LoadCounters::default(),
@@ -386,10 +401,15 @@ impl WinTinEngine {
             self.common.pathdirs = removed.pathdirs;
         }
 
-        if let Some(reason) = reason.filter(|r| !r.is_empty()) {
-            self.tintin_puts(&format!("#SESSION '{}' DIED ({reason}).", removed.name), None);
+        // Route session lifecycle notices to the global console (`WIN_MAIN`) only so
+        // closing/disconnecting one session never pollutes another live session's window.
+        let died_msg = if let Some(reason) = reason.filter(|r| !r.is_empty()) {
+            format!("#SESSION '{}' DIED ({reason}).", removed.name)
         } else {
-            self.tintin_puts(&format!("#SESSION '{}' DIED.", removed.name), None);
+            format!("#SESSION '{}' DIED.", removed.name)
+        };
+        if self.puts_echoing {
+            self.show_in_window(&format!("{died_msg}\r\n"), WIN_MAIN);
         }
 
         self.events.push(EngineEvent::DisconnectSession {
@@ -400,12 +420,19 @@ impl WinTinEngine {
             Some(active) if active == idx => {
                 if self.sessions.is_empty() {
                     self.active_session = None;
-                    self.tintin_puts("#THERE'S NO ACTIVE SESSION NOW.", None);
+                    if self.puts_echoing {
+                        self.show_in_window("#THERE'S NO ACTIVE SESSION NOW.\r\n", WIN_MAIN);
+                    }
                 } else {
                     let next = idx.min(self.sessions.len() - 1);
                     self.active_session = Some(next);
                     let next_name = self.sessions[next].name.clone();
-                    self.tintin_puts(&format!("#SESSION '{next_name}' ACTIVATED."), None);
+                    if self.puts_echoing {
+                        self.show_in_window(
+                            &format!("#SESSION '{next_name}' ACTIVATED.\r\n"),
+                            WIN_MAIN,
+                        );
+                    }
                 }
             }
             Some(active) if active > idx => {
@@ -449,18 +476,22 @@ impl WinTinEngine {
             let echoed = if command.is_empty() {
                 "\r\n".to_string()
             } else {
-                format!("\x1b[38;2;242;229;168m{command}\x1b[99m\r\n")
+                format!("{USER_INPUT_ECHO_ANSI}{command}{ECHO_RESET_ANSI}\r\n")
             };
             if self.splitting {
                 self.show_in_window(&format!("{echoed}> "), WIN_INPUT);
             } else {
                 self.echo_main(&echoed, target_ses);
+                if let Some(idx) = target_ses.filter(|&i| i < self.sessions.len()) {
+                    self.sessions[idx].prompt_unterminated = false;
+                }
             }
         } else {
             self.term_echoing = true;
             if let Some(idx) = target_ses {
                 if let Some(ses) = self.sessions.get_mut(idx) {
                     ses.hide_input = false;
+                    ses.prompt_unterminated = false;
                 }
             }
             if !self.splitting {
@@ -648,18 +679,24 @@ impl WinTinEngine {
             // 4096-byte TCP read chunk (matching MAIN.C's `more_coming` behavior so prompts
             // without CRLF/GA appear immediately and trigger password detection).
             let flush_trailing = saw_prompt_signal || raw_bytes.len() < 4096;
-            self.process_mud_text(ses_idx, &text_chunk, flush_trailing);
+            self.process_mud_text(ses_idx, &text_chunk, flush_trailing, saw_prompt_signal);
         }
     }
 
     /// Process already-decoded MUD text (also convenient for tests).
     pub fn feed_mud_text(&mut self, session_name: &str, text: &str) {
         if let Some(ses_idx) = self.find_session_index(session_name) {
-            self.process_mud_text(ses_idx, text, true);
+            self.process_mud_text(ses_idx, text, true, false);
         }
     }
 
-    fn process_mud_text(&mut self, ses_idx: usize, incoming: &str, flush_trailing: bool) {
+    fn process_mud_text(
+        &mut self,
+        ses_idx: usize,
+        incoming: &str,
+        flush_trailing: bool,
+        saw_prompt_signal: bool,
+    ) {
         let ses_id = self.sessions[ses_idx].id;
 
         // Log ANSI-stripped output if logging is active (`MAIN.C:664-680`).
@@ -733,6 +770,7 @@ impl WinTinEngine {
                     output_accum.push_str(&processed);
                     output_accum.push_str("\r\n");
                 }
+                self.drain_action_echoes_into(&mut output_accum, false);
                 current_line = String::new();
                 vis_len = 0;
                 continue;
@@ -759,16 +797,29 @@ impl WinTinEngine {
                     output_accum.push_str(&processed);
                     output_accum.push_str("\r\n");
                 }
+                self.drain_action_echoes_into(&mut output_accum, false);
                 current_line = tail;
                 vis_len = strip_ansi_cow(&current_line).chars().count();
             }
         }
 
+        let mut ended_with_unterminated_prompt = false;
         if !current_line.is_empty() {
             if let Some(cur_idx) = self.find_session_by_id(ses_id) {
                 if flush_trailing && !has_trailing_partial_ansi(&current_line) {
                     if let Some(processed) = self.do_one_line(current_line, cur_idx, ses_id) {
+                        let is_prompt =
+                            saw_prompt_signal || looks_like_prompt(&strip_ansi_cow(&processed));
                         output_accum.push_str(&processed);
+                        if !self.pending_action_echoes.is_empty() {
+                            // Action triggered on an unterminated prompt line: drop down a line
+                            // before echoing the pale-orange action command.
+                            self.drain_action_echoes_into(&mut output_accum, true);
+                        } else if is_prompt {
+                            ended_with_unterminated_prompt = true;
+                        }
+                    } else {
+                        self.drain_action_echoes_into(&mut output_accum, false);
                     }
                 } else {
                     self.sessions[cur_idx].partial_line = current_line;
@@ -783,6 +834,21 @@ impl WinTinEngine {
         if let Some(cur_idx) = self.find_session_by_id(ses_id) {
             let is_active = self.active_session == Some(cur_idx);
             let is_snooped = self.sessions[cur_idx].snoopstatus;
+
+            // If the previous chunk left an unterminated prompt (e.g. `Exits:NEU> `) on the
+            // current terminal line and new MUD output arrives without a leading newline,
+            // drop down a line so server output never glues onto the prompt.
+            if self.sessions[cur_idx].prompt_unterminated
+                && !output_accum.starts_with('\r')
+                && !output_accum.starts_with('\n')
+                && self.sessions[cur_idx]
+                    .buffer
+                    .current()
+                    .is_some_and(|l| !l.plain.is_empty())
+            {
+                output_accum.insert_str(0, "\r\n");
+            }
+            self.sessions[cur_idx].prompt_unterminated = ended_with_unterminated_prompt;
 
             // Always update the session's own buffer so background tabs and detached windows stay live.
             self.conio_for_session(&output_accum, Some(cur_idx));
@@ -853,8 +919,20 @@ impl WinTinEngine {
 
         // Pre-substitution actions (when `!presub`).
         if !self.config.presub && !self.sessions[ses_idx].ignore {
+            let prev_in_mud = self.in_mud_line;
+            let prev_echo_ses = self.action_echo_ses_id;
+            self.in_mud_line = true;
+            self.action_echo_ses_id = Some(ses_id);
             self.check_all_actions(&plain, Some(ses_idx));
-            ses_idx = self.find_session_by_id(ses_id)?;
+            self.in_mud_line = prev_in_mud;
+            self.action_echo_ses_id = prev_echo_ses;
+            ses_idx = match self.find_session_by_id(ses_id) {
+                Some(i) => i,
+                None => {
+                    self.pending_action_echoes.clear();
+                    return None;
+                }
+            };
         }
 
         // Substitutes & Gags (when `!togglesubs` and session has substitutes).
@@ -893,8 +971,20 @@ impl WinTinEngine {
 
         // Post-substitution actions (when `presub`).
         if self.config.presub && !self.sessions[ses_idx].ignore {
+            let prev_in_mud = self.in_mud_line;
+            let prev_echo_ses = self.action_echo_ses_id;
+            self.in_mud_line = true;
+            self.action_echo_ses_id = Some(ses_id);
             self.check_all_actions(&plain, Some(ses_idx));
-            ses_idx = self.find_session_by_id(ses_id)?;
+            self.in_mud_line = prev_in_mud;
+            self.action_echo_ses_id = prev_echo_ses;
+            ses_idx = match self.find_session_by_id(ses_id) {
+                Some(i) => i,
+                None => {
+                    self.pending_action_echoes.clear();
+                    return None;
+                }
+            };
         }
 
         // `#highlight` — zero-clone O(1) swap of `highs` and `myvars`.
@@ -1099,7 +1189,9 @@ impl WinTinEngine {
                         cur_ses_idx,
                     );
                 }
+                self.in_action_depth += 1;
                 self.parse_input(&cmd, cur_ses_idx);
+                self.in_action_depth -= 1;
 
                 // If the action list was mutated (e.g. `#unaction` or `#zap`), verify node survival.
                 let new_ses_idx = match ses_id {
@@ -1125,6 +1217,19 @@ impl WinTinEngine {
             }
 
             idx += 1;
+        }
+    }
+
+    fn drain_action_echoes_into(&mut self, output_accum: &mut String, leading_newline: bool) {
+        if self.pending_action_echoes.is_empty() {
+            return;
+        }
+        if leading_newline && !output_accum.ends_with('\n') {
+            output_accum.push_str("\r\n");
+        }
+        for echo in self.pending_action_echoes.drain(..) {
+            output_accum.push_str(&echo);
+            output_accum.push_str("\r\n");
         }
     }
 
@@ -1535,6 +1640,10 @@ impl WinTinEngine {
     }
 
     pub fn conio_for_session(&mut self, text: &str, ses_idx: Option<usize>) {
+        if !has_window_switch(text) {
+            self.echo_main(text, ses_idx);
+            return;
+        }
         let chunks = split_window_switches(text);
         for chunk in chunks {
             if chunk.window == WIN_MAIN {
@@ -1573,12 +1682,22 @@ impl WinTinEngine {
         if !self.puts_echoing {
             return;
         }
-        let line = format!("{text}\r\n");
-        if let Some(idx) = ses_idx {
-            self.conio_for_session(&line, Some(idx));
+        let target = ses_idx.or(self.active_session);
+        let needs_leading_nl = target
+            .and_then(|idx| self.sessions.get(idx))
+            .is_some_and(|ses| {
+                ses.prompt_unterminated
+                    && ses.buffer.current().is_some_and(|l| !l.plain.is_empty())
+            });
+        let line = if needs_leading_nl {
+            format!("\r\n{text}\r\n")
         } else {
-            self.conio_for_session(&line, self.active_session);
+            format!("{text}\r\n")
+        };
+        if let Some(idx) = target.filter(|&i| i < self.sessions.len()) {
+            self.sessions[idx].prompt_unterminated = false;
         }
+        self.conio_for_session(&line, target);
     }
 
     pub fn tintin_debug(&mut self, text: &str, ses_idx: Option<usize>) {
@@ -1610,10 +1729,24 @@ impl WinTinEngine {
 
     fn write_line_mud(&mut self, line: &str, ses_idx: usize) {
         if let Some(ses) = self.sessions.get(ses_idx) {
+            let ses_name = ses.name.clone();
+            let ses_id = ses.id;
+            let is_password = ses.hide_input;
             self.events.push(EngineEvent::SendLine {
-                session_name: ses.name.clone(),
+                session_name: ses_name,
                 line: line.to_string(),
             });
+            // Echo commands actually sent to the MUD by triggered `#action` rules in soft
+            // pale orange (skips password prompts and silent `#var`/`#if`/`#panel` triggers).
+            if self.in_action_depth > 0 && !is_password && !line.trim().is_empty() {
+                let orange_echo = format!("{ACTION_ECHO_ANSI}{line}{ECHO_RESET_ANSI}");
+                if self.in_mud_line && self.action_echo_ses_id == Some(ses_id) {
+                    self.pending_action_echoes.push(orange_echo);
+                } else {
+                    self.echo_main(&format!("{orange_echo}\r\n"), Some(ses_idx));
+                    self.sessions[ses_idx].prompt_unterminated = false;
+                }
+            }
         }
     }
 
@@ -3593,4 +3726,14 @@ fn has_trailing_partial_ansi(s: &str) -> bool {
         }
     }
     false
+}
+
+/// Heuristic to detect an unterminated MUD prompt line (e.g. `287H 131V ... Exits:NEU> `,
+/// `Password: `, `[More?] `) so subsequent server output drops cleanly to a fresh line.
+fn looks_like_prompt(plain: &str) -> bool {
+    let trimmed = plain.trim_end();
+    matches!(
+        trimmed.as_bytes().last(),
+        Some(b'>' | b':' | b'?' | b']' | b'$' | b'#')
+    )
 }

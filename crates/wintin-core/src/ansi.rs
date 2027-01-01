@@ -238,6 +238,7 @@ pub fn strip_ansi(input: &str) -> String {
     }
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
+    let mut chunk_start = 0usize;
     let mut i = 0usize;
 
     while i < bytes.len() {
@@ -249,28 +250,29 @@ pub fn strip_ansi(input: &str) -> String {
                 }
                 if end >= bytes.len() {
                     // Partial ANSI sequence at end of string: strip it (matches MAIN.C::strip).
-                    break;
+                    out.push_str(&input[chunk_start..i]);
+                    return out;
                 }
                 if bytes[end] == b'm' {
+                    out.push_str(&input[chunk_start..i]);
                     i = end + 1;
+                    chunk_start = i;
                     continue;
                 }
-                // Non-SGR CSI sequence (e.g. cursor/erase): copy literally or skip?
-                // Original strip() leaves non-m sequences alone and continues from `end`.
-                out.push_str(&input[i..end]);
+                // Non-SGR CSI sequence: preserve literally and advance to `end`.
                 i = end;
                 continue;
             } else if i + 1 == bytes.len() {
                 // Trailing bare ESC: strip it (matches MAIN.C::strip).
-                break;
+                out.push_str(&input[chunk_start..i]);
+                return out;
             }
         }
-        // Advance by one UTF-8 char.
-        let ch = input[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
+        // Safe for UTF-8: 0x1b (< 0x80) never appears in UTF-8 continuation bytes.
+        i += 1;
     }
 
+    out.push_str(&input[chunk_start..]);
     out
 }
 
@@ -281,9 +283,18 @@ pub fn parse_ansi_spans(
     current: &mut ColorState,
     previous: &mut ColorState,
 ) -> Vec<StyledSpan> {
+    if input.is_empty() {
+        return Vec::new();
+    }
+    let bytes = input.as_bytes();
+    if !bytes.contains(&0x1b) {
+        return vec![StyledSpan {
+            text: input.to_string(),
+            style: *current,
+        }];
+    }
     let mut spans: Vec<StyledSpan> = Vec::new();
     let mut text_start = 0usize;
-    let bytes = input.as_bytes();
     let mut i = 0usize;
 
     let push_slice = |spans: &mut Vec<StyledSpan>, slice: &str, style: ColorState| {
@@ -340,8 +351,8 @@ pub fn parse_ansi_spans(
                 }
             }
         }
-        let ch = input[i..].chars().next().unwrap();
-        i += ch.len_utf8();
+        // Safe for UTF-8: 0x1b (< 0x80) never appears in UTF-8 continuation bytes.
+        i += 1;
     }
 
     push_slice(&mut spans, &input[text_start..], *current);
@@ -361,6 +372,25 @@ pub struct WindowChunk {
 
 /// Parse WinTin's window-switch escape sequences (`\x1b[5Xm` and `\x1b[6Xm`)
 /// routed by `#highlight {51} ...` through `{69}`.
+/// Fast O(N) scan (zero heap allocations) checking whether `input` contains any
+/// WinTin child-window switch sequence (`\x1b[5Nm`, `\x1b[6Nm`, `\x1b[5N,`, `\x1b[6N,`).
+pub fn has_window_switch(input: &str) -> bool {
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    while i + 4 < bytes.len() {
+        if bytes[i] == 0x1b
+            && bytes[i + 1] == b'['
+            && (bytes[i + 2] == b'5' || bytes[i + 2] == b'6')
+            && bytes[i + 3].is_ascii_digit()
+            && (bytes[i + 4] == b'm' || bytes[i + 4] == b',')
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 pub fn split_window_switches(input: &str) -> Vec<WindowChunk> {
     let mut chunks = Vec::new();
     let bytes = input.as_bytes();
@@ -425,9 +455,4 @@ pub fn split_window_switches(input: &str) -> Vec<WindowChunk> {
     }
 
     chunks
-}
-
-/// Visible display length of a string excluding ANSI SGR sequences.
-pub fn visible_len(input: &str) -> usize {
-    strip_ansi_cow(input).chars().count()
 }

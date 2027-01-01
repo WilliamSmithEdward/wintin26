@@ -704,13 +704,14 @@ fn paint_terminal_line(
     galley_cache: &mut HashMap<u64, (usize, usize, Arc<egui::Galley>)>,
 ) {
     let painter = ui.painter();
-    let overflowed = if raw_ansi_mode {
-        line.raw.chars().count() > max_cols
+    let line_text = if raw_ansi_mode {
+        line.raw.as_str()
     } else {
-        line.plain.chars().count() > max_cols
+        line.plain.as_str()
     };
+    let overflowed = line_text.len() > max_cols && line_text.chars().count() > max_cols;
     let trunc_cols = if overflowed {
-        Some(max_cols.saturating_sub(4))
+        Some(max_cols.saturating_sub(3))
     } else {
         None
     };
@@ -718,7 +719,7 @@ fn paint_terminal_line(
         .map(|c| text_origin.x + c as f32 * char_width)
         .unwrap_or(row_rect.max.x);
 
-    // 1. ANSI span background fills (clamped before the `...` overflow pill).
+    // 1. ANSI span background fills (clamped before the inline `...` overflow marker).
     if !raw_ansi_mode {
         let mut col_offset = 0usize;
         for span in &line.spans {
@@ -796,38 +797,14 @@ fn paint_terminal_line(
     }
 
     let sig = (line.plain.len(), line.spans.len());
-    let galley = if cacheable {
-        if let Some((plen, slen, cached)) = galley_cache.get(&abs_line_id) {
-            if (*plen, *slen) == sig {
-                Arc::clone(cached)
-            } else {
-                let g = build_line_galley(
-                    ui,
-                    line,
-                    palette,
-                    mono_font,
-                    bold_font,
-                    raw_ansi_mode,
-                    trunc_cols,
-                );
-                galley_cache.insert(abs_line_id, (sig.0, sig.1, Arc::clone(&g)));
-                g
-            }
-        } else {
-            let g = build_line_galley(
-                ui,
-                line,
-                palette,
-                mono_font,
-                bold_font,
-                raw_ansi_mode,
-                trunc_cols,
-            );
-            galley_cache.insert(abs_line_id, (sig.0, sig.1, Arc::clone(&g)));
-            g
-        }
+    let galley = if cacheable
+        && galley_cache
+            .get(&abs_line_id)
+            .is_some_and(|(plen, slen, _)| (*plen, *slen) == sig)
+    {
+        Arc::clone(&galley_cache[&abs_line_id].2)
     } else {
-        build_line_galley(
+        let g = build_line_galley(
             ui,
             line,
             palette,
@@ -835,7 +812,11 @@ fn paint_terminal_line(
             bold_font,
             raw_ansi_mode,
             trunc_cols,
-        )
+        );
+        if cacheable {
+            galley_cache.insert(abs_line_id, (sig.0, sig.1, Arc::clone(&g)));
+        }
+        g
     };
     let y_offset = ((row_height - galley.size().y) * 0.5).max(0.0).round();
     painter.galley(
@@ -843,34 +824,6 @@ fn paint_terminal_line(
         galley,
         palette.terminal_fg(),
     );
-
-    if overflowed {
-        // Visually distinct `...` pill badge at the right edge (clearly UI chrome,
-        // distinct from MUD game text; full line remains intact for copy & UIA).
-        let badge_w = (char_width * 3.0 + 8.0).round();
-        let badge_h = (row_height - 4.0).max(12.0).round();
-        let badge_rect = Rect::from_min_size(
-            Pos2::new(
-                (row_rect.max.x - badge_w - 8.0).round(),
-                (row_rect.center().y - badge_h * 0.5).round(),
-            ),
-            Vec2::new(badge_w, badge_h),
-        );
-        painter.rect_filled(badge_rect, CornerRadius::same(3), palette.elevated_bg());
-        painter.rect_stroke(
-            badge_rect,
-            CornerRadius::same(3),
-            Stroke::new(1.0, palette.border()),
-            egui::StrokeKind::Inside,
-        );
-        painter.text(
-            badge_rect.center(),
-            Align2::CENTER_CENTER,
-            "...",
-            FontId::proportional((mono_font.size - 2.0).clamp(10.0, 14.0)),
-            palette.muted_fg(),
-        );
-    }
 }
 
 fn build_line_galley(
@@ -924,16 +877,40 @@ fn build_line_galley(
                 underline,
                 ..Default::default()
             };
-            let span_chars = span.text.chars().count();
+            let span_chars = if span.text.is_ascii() {
+                span.text.len()
+            } else {
+                span.text.chars().count()
+            };
             if span_chars <= remaining {
                 job.append(&span.text, 0.0, fmt);
                 remaining -= span_chars;
             } else {
-                let cut: String = span.text.chars().take(remaining).collect();
-                job.append(&cut, 0.0, fmt);
+                let cut_end = if span.text.is_ascii() {
+                    remaining
+                } else {
+                    span.text
+                        .char_indices()
+                        .nth(remaining)
+                        .map(|(idx, _)| idx)
+                        .unwrap_or(span.text.len())
+                };
+                job.append(&span.text[..cut_end], 0.0, fmt);
                 remaining = 0;
             }
         }
+    }
+
+    if trunc_cols.is_some() {
+        job.append(
+            "...",
+            0.0,
+            TextFormat {
+                font_id: mono_font.clone(),
+                color: palette.overflow_ellipsis_fg(),
+                ..Default::default()
+            },
+        );
     }
 
     ui.fonts_mut(|f| f.layout_job(job))
@@ -1048,10 +1025,12 @@ fn show_scroll_lock_pill(
     };
 
     egui::Area::new(Id::unique((id_salt, "scroll_lock_pill")))
-        .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-16.0, -10.0))
+        .fixed_pos(Pos2::new(outer_rect.max.x - 16.0, outer_rect.max.y - 10.0))
+        .pivot(Align2::RIGHT_BOTTOM)
         .constrain_to(outer_rect)
         .order(egui::Order::Foreground)
         .show(ui.ctx(), |ui| {
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
             if ui.add(compact_button(&label)).clicked() {
                 state.jump_to_bottom();
             }
@@ -1080,6 +1059,9 @@ fn word_bounds_at(line: &str, col: usize) -> (usize, usize) {
 }
 
 fn find_url_at_col(line: &str, col: usize) -> Option<&str> {
+    if !line.contains("http://") && !line.contains("https://") && !line.contains("www.") {
+        return None;
+    }
     let mut char_idx = 0usize;
     for token in line.split_inclusive(' ') {
         let trimmed = token
