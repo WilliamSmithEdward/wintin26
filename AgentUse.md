@@ -19,14 +19,15 @@ Dragging a detached OS window back over the main window darkens the dragged wind
 
 ## Accessible UIA Nodes (Per Session Window)
 
-Every live session viewport (both in docked split panes and in detached OS windows) exposes four deterministic UIA elements:
+Every live session viewport (both in docked split panes and in detached OS windows) exposes five deterministic UIA elements:
 
 | UIA Name (`Label`) | Role / Type | Purpose |
 |---|---|---|
 | `Command input (<session_name>)` | Text input | Send commands to `<session_name>` |
 | `Send` | Button (invisible UIA target) | Submit current command input (UIA `InvokePattern`) |
 | `Session status (<session_name>)` | Read-only value | Machine-readable state summary |
-| `Terminal output (<session_name>)` | Read-only value | Last 80 ANSI-stripped plain-text lines (newline-separated) |
+| `Terminal output (<session_name>)` | Read-only value | Last `N` ANSI-stripped plain-text lines (default `300`, newline-separated) |
+| `Output tail lines (<session_name>)` | Text input (invisible UIA target) | Optional line-count control (`1..=5000`, default `300`); call `SetValue("50")` or `SetValue("default")` without focusing |
 
 When no session tab is open (Welcome view), the bottom input bar exposes `Command input` and `Send`.
 
@@ -35,11 +36,12 @@ When no session tab is open (Welcome view), the bottom input bar exposes `Comman
 Semicolon-separated key-value pairs exposed as the node's UIA `Value`:
 
 ```text
-session=<name>; host=<host>:<port>; connected=<bool>; password_mode=<bool>; lines=<total_lines>; unread=<count>; tick=<secs|off>; panel1=<text>; panel2=<text>; prompt=<latest_nonempty_line>
+session=<name>; host=<host>:<port>; connected=<bool>; password_mode=<bool>; ver=<u64>; tail=<tail_lines>; lines=<total_lines>; unread=<count>; tick=<secs|off>; panel1=<text>; panel2=<text>; prompt=<latest_nonempty_line>
 ```
 
-Tips for fast polling:
-- Track `lines=<total_lines>` to detect new MUD output in O(1) before diffing `Terminal output (<session_name>)`.
+Tips for lowest-latency polling:
+- Poll `Session status (<session_name>)` first (~150 bytes) and check `ver=<u64>` (a monotonic counter that increments on every buffer change, even after scrollback hits capacity). Skip reading `Terminal output (<session_name>)` completely whenever `ver` is unchanged.
+- Tune `Output tail lines (<session_name>)` via `ValuePattern.SetValue("40")` during fast combat loops (or `"1000"` when inspecting long room/help output, `"default"` to return to `300`) to minimize UIA IPC payload size.
 - Check `password_mode=true` before sending commands so credentials are never logged or misrouted.
 - Use `prompt=<latest_nonempty_line>` to read HP/Mana/Movement/Exits directly without parsing the full transcript.
 

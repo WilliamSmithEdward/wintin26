@@ -315,6 +315,52 @@ fn gui_uia_automation_submission_profile_inheritance_and_session_isolation() {
     let payne_after = &harness.state().engine.sessions
         [harness.state().engine.find_session_index("payne").unwrap()];
     assert!(payne_after.buffer.lines().iter().any(|l| l.plain == "look"));
+
+    // Verify configurable UIA tail lines (default 300, caller-adjustable via SetValue)
+    // and monotonic `ver=` / `tail=` fields in `Session status (payne)`.
+    for n in 1..=20 {
+        harness
+            .state_mut()
+            .engine
+            .feed_mud_text("payne", &format!("room line {n}\r\n"));
+    }
+    harness.run_steps(2);
+    let status_val = harness
+        .get_by_label("Session status (payne)")
+        .value()
+        .unwrap_or_default()
+        .to_string();
+    assert!(status_val.contains("tail=300;"), "status_val={status_val}");
+    assert!(status_val.contains("ver="), "status_val={status_val}");
+
+    let tail_id = egui::Id::unique((salt.as_str(), "uia_tail_lines"));
+    harness
+        .input_mut()
+        .events
+        .push(egui::Event::AccessKitActionRequest(
+            egui::accesskit::ActionRequest {
+                action: egui::accesskit::Action::SetValue,
+                target_tree: egui::accesskit::TreeId::ROOT,
+                target_node: tail_id.accesskit_id(),
+                data: Some(egui::accesskit::ActionData::Value("5".into())),
+            },
+        ));
+    harness.run_steps(2);
+
+    let status_after = harness
+        .get_by_label("Session status (payne)")
+        .value()
+        .unwrap_or_default()
+        .to_string();
+    assert!(status_after.contains("tail=5;"), "status_after={status_after}");
+    let out_after = harness
+        .get_by_label("Terminal output (payne)")
+        .value()
+        .unwrap_or_default()
+        .to_string();
+    assert_eq!(out_after.split('\n').count(), 5, "out_after={out_after}");
+    assert!(out_after.contains("room line 20"));
+    assert!(!out_after.contains("room line 1\n"));
 }
 
 #[test]
