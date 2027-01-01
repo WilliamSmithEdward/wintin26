@@ -904,9 +904,9 @@ fn build_line_galley(
     if trunc_cols.is_some() {
         job.append(
             "...",
-            0.0,
+            3.0,
             TextFormat {
-                font_id: mono_font.clone(),
+                font_id: FontId::proportional(mono_font.size),
                 color: palette.overflow_ellipsis_fg(),
                 ..Default::default()
             },
