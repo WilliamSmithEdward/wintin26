@@ -245,7 +245,7 @@ impl ThemePalette {
         v.menu_corner_radius = CornerRadius::same(6);
         v.window_stroke = Stroke::new(1.0, border);
         v.selection.bg_fill = hover_bg;
-        v.selection.stroke = Stroke::new(2.0, highlight);
+        v.selection.stroke = Stroke::new(1.0, fg);
         v.text_cursor.stroke = Stroke::new(1.5, fg);
         v.hyperlink_color = fg;
         v.interact_cursor = Some(CursorIcon::PointingHand);

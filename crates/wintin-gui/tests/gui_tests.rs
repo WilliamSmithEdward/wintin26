@@ -315,18 +315,18 @@ fn gui_charcoal_visuals_are_consistent_and_buttons_never_expand() {
         assert_eq!(state.corner_radius, egui::CornerRadius::same(5));
         assert_eq!(state.bg_stroke.width, 1.0);
     }
-    // Unified highlight border color shared across hover, active, dividers, and focus rings.
+    // Unified highlight border color shared across hover, active, and dividers.
     assert_eq!(vis.widgets.hovered.bg_stroke.color, pal.highlight_border());
     assert_eq!(vis.widgets.active.bg_stroke.color, pal.highlight_border());
-    assert_eq!(vis.selection.stroke.color, pal.highlight_border());
-    // High-contrast foreground text on inactive, hovered, and active widgets (never dark-on-dark).
-    for (name, state) in [
-        ("inactive", &vis.widgets.inactive),
-        ("hovered", &vis.widgets.hovered),
-        ("active", &vis.widgets.active),
+    // Selected text (TextEdit selection and selectable_label) stays high-contrast.
+    assert_eq!(vis.selection.stroke.color, pal.terminal_fg());
+    // High-contrast foreground text on inactive, hovered, active, and selected widgets (never dark-on-dark).
+    for (name, fg, bg) in [
+        ("inactive", vis.widgets.inactive.fg_stroke.color, vis.widgets.inactive.bg_fill),
+        ("hovered", vis.widgets.hovered.fg_stroke.color, vis.widgets.hovered.bg_fill),
+        ("active", vis.widgets.active.fg_stroke.color, vis.widgets.active.bg_fill),
+        ("selection", vis.selection.stroke.color, vis.selection.bg_fill),
     ] {
-        let fg = state.fg_stroke.color;
-        let bg = state.bg_fill;
         let fg_lum = (fg.r() as i32 + fg.g() as i32 + fg.b() as i32) / 3;
         let bg_lum = (bg.r() as i32 + bg.g() as i32 + bg.b() as i32) / 3;
         assert!(
