@@ -43,6 +43,7 @@ struct SessionScriptBinding {
     path: PathBuf,
     inherited_baseline: CommonLists,
     last_saved_diff: String,
+    last_checked_version: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -554,15 +555,19 @@ impl WinTinApp {
 
                 // 4. Bind character script for automatic saving on prompt script edits.
                 if let Some(path) = spec.character_script {
-                    let last_saved_diff = self
+                    let (last_saved_diff, last_checked_version) = self
                         .engine
                         .find_session_by_id(ses_id)
                         .map(|idx| {
-                            let cur = self.engine.sessions[idx].snapshot_lists();
-                            format_session_diff_file(
-                                self.engine.config.tintin_char,
-                                &cur,
-                                &inherited_baseline,
+                            let ses = &self.engine.sessions[idx];
+                            let cur = ses.snapshot_lists();
+                            (
+                                format_session_diff_file(
+                                    self.engine.config.tintin_char,
+                                    &cur,
+                                    &inherited_baseline,
+                                ),
+                                ses.script_version,
                             )
                         })
                         .unwrap_or_default();
@@ -572,6 +577,7 @@ impl WinTinApp {
                             path,
                             inherited_baseline,
                             last_saved_diff,
+                            last_checked_version,
                         },
                     );
                 }
@@ -1616,6 +1622,11 @@ impl WinTinApp {
         let Some(binding) = self.session_scripts.get_mut(&ses_id) else {
             return;
         };
+        let cur_version = self.engine.sessions[ses_idx].script_version;
+        if cur_version == binding.last_checked_version {
+            return;
+        }
+        binding.last_checked_version = cur_version;
         let current = self.engine.sessions[ses_idx].snapshot_lists();
         let new_diff = format_session_diff_file(
             self.engine.config.tintin_char,

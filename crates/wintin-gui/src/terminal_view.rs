@@ -615,8 +615,21 @@ fn paint_terminal_line(
     galley_cache: &mut HashMap<u64, (usize, usize, Arc<egui::Galley>)>,
 ) {
     let painter = ui.painter();
+    let overflowed = if raw_ansi_mode {
+        line.raw.chars().count() > max_cols
+    } else {
+        line.plain.chars().count() > max_cols
+    };
+    let trunc_cols = if overflowed {
+        Some(max_cols.saturating_sub(4))
+    } else {
+        None
+    };
+    let max_text_x = trunc_cols
+        .map(|c| text_origin.x + c as f32 * char_width)
+        .unwrap_or(row_rect.max.x);
 
-    // 1. ANSI span background fills.
+    // 1. ANSI span background fills (clamped before the `...` overflow pill).
     if !raw_ansi_mode {
         let mut col_offset = 0usize;
         for span in &line.spans {
@@ -624,22 +637,27 @@ fn paint_terminal_line(
             let (_, bg_opt) = palette.resolve_style(span.style);
             if let Some(bg_col) = bg_opt {
                 let x0 = text_origin.x + col_offset as f32 * char_width;
-                let x1 = x0 + span_cols as f32 * char_width;
-                let bg_rect = Rect::from_min_max(
-                    Pos2::new(x0, row_rect.min.y),
-                    Pos2::new(x1, row_rect.max.y),
-                );
-                painter.rect_filled(bg_rect, 0.0, bg_col);
+                let x1 = (x0 + span_cols as f32 * char_width).min(max_text_x);
+                if x1 > x0 {
+                    let bg_rect = Rect::from_min_max(
+                        Pos2::new(x0, row_rect.min.y),
+                        Pos2::new(x1, row_rect.max.y),
+                    );
+                    painter.rect_filled(bg_rect, 0.0, bg_col);
+                }
             }
             col_offset += span_cols;
         }
     }
 
-    // 2. Search match highlights.
+    // 2. Search match highlights (clamped before the `...` overflow pill).
     if let Some(hits) = search_hits {
         for &(c0, c1, is_active) in hits {
             let x0 = text_origin.x + c0 as f32 * char_width;
-            let x1 = text_origin.x + c1 as f32 * char_width;
+            let x1 = (text_origin.x + c1 as f32 * char_width).min(max_text_x);
+            if x1 <= x0 {
+                continue;
+            }
             let fill = if is_active {
                 ThemePalette::rgba(palette.search_active_bg)
             } else {
@@ -656,7 +674,7 @@ fn paint_terminal_line(
         }
     }
 
-    // 3. Selection highlight.
+    // 3. Selection highlight (clamped before the `...` overflow pill).
     if let Some((start, end)) = selection_range {
         if row_idx >= start.line && row_idx <= end.line {
             let line_cols = line.plain.chars().count();
@@ -668,15 +686,17 @@ fn paint_terminal_line(
             };
             if sel_c1 > sel_c0 {
                 let x0 = text_origin.x + sel_c0 as f32 * char_width;
-                let x1 = text_origin.x + sel_c1 as f32 * char_width;
-                painter.rect_filled(
-                    Rect::from_min_max(
-                        Pos2::new(x0, row_rect.min.y),
-                        Pos2::new(x1, row_rect.max.y),
-                    ),
-                    0.0,
-                    ThemePalette::rgba(palette.selection_bg),
-                );
+                let x1 = (text_origin.x + sel_c1 as f32 * char_width).min(max_text_x);
+                if x1 > x0 {
+                    painter.rect_filled(
+                        Rect::from_min_max(
+                            Pos2::new(x0, row_rect.min.y),
+                            Pos2::new(x1, row_rect.max.y),
+                        ),
+                        0.0,
+                        ThemePalette::rgba(palette.selection_bg),
+                    );
+                }
             }
         }
     }
@@ -685,17 +705,6 @@ fn paint_terminal_line(
     if !raw_ansi_mode && line.spans.is_empty() {
         return;
     }
-
-    let overflowed = if raw_ansi_mode {
-        line.raw.chars().count() > max_cols
-    } else {
-        line.plain.chars().count() > max_cols
-    };
-    let trunc_cols = if overflowed {
-        Some(max_cols.saturating_sub(4))
-    } else {
-        None
-    };
 
     let sig = (line.plain.len(), line.spans.len());
     let galley = if cacheable {

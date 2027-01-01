@@ -48,6 +48,8 @@ pub struct Session {
     pub ignore: bool,
     pub logfile: Option<File>,
     pub logfile_path: Option<String>,
+    /// Monotonic counter bumped whenever any persistent scripting list mutates.
+    pub script_version: u64,
 
     pub aliases: TinList,
     pub actions: TinList,
@@ -108,6 +110,7 @@ impl Session {
             ignore: default_ignore,
             logfile: None,
             logfile_path: None,
+            script_version: 0,
             aliases: common.aliases.copy_sorted(ListMode::Alpha),
             actions: common.actions.copy_sorted(ListMode::Priority),
             subs: common.subs.copy_sorted(ListMode::Alpha),
@@ -142,6 +145,7 @@ impl Session {
         self.captures.clear();
         self.path.clear();
         self.pathdirs.clear();
+        self.script_version = self.script_version.wrapping_add(1);
     }
 
     /// Push a command to the front of session history (index 0 = most recent).

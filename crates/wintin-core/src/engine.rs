@@ -3377,7 +3377,10 @@ impl WinTinEngine {
 
     pub fn list_aliases_mut(&mut self, ses_idx: Option<usize>) -> &mut TinList {
         match ses_idx {
-            Some(i) if i < self.sessions.len() => &mut self.sessions[i].aliases,
+            Some(i) if i < self.sessions.len() => {
+                self.sessions[i].script_version = self.sessions[i].script_version.wrapping_add(1);
+                &mut self.sessions[i].aliases
+            }
             _ => &mut self.common.aliases,
         }
     }
@@ -3391,7 +3394,10 @@ impl WinTinEngine {
 
     pub fn list_actions_mut(&mut self, ses_idx: Option<usize>) -> &mut TinList {
         match ses_idx {
-            Some(i) if i < self.sessions.len() => &mut self.sessions[i].actions,
+            Some(i) if i < self.sessions.len() => {
+                self.sessions[i].script_version = self.sessions[i].script_version.wrapping_add(1);
+                &mut self.sessions[i].actions
+            }
             _ => &mut self.common.actions,
         }
     }
@@ -3405,7 +3411,10 @@ impl WinTinEngine {
 
     pub fn list_subs_mut(&mut self, ses_idx: Option<usize>) -> &mut TinList {
         match ses_idx {
-            Some(i) if i < self.sessions.len() => &mut self.sessions[i].subs,
+            Some(i) if i < self.sessions.len() => {
+                self.sessions[i].script_version = self.sessions[i].script_version.wrapping_add(1);
+                &mut self.sessions[i].subs
+            }
             _ => &mut self.common.subs,
         }
     }
@@ -3419,7 +3428,10 @@ impl WinTinEngine {
 
     pub fn list_antisubs_mut(&mut self, ses_idx: Option<usize>) -> &mut TinList {
         match ses_idx {
-            Some(i) if i < self.sessions.len() => &mut self.sessions[i].antisubs,
+            Some(i) if i < self.sessions.len() => {
+                self.sessions[i].script_version = self.sessions[i].script_version.wrapping_add(1);
+                &mut self.sessions[i].antisubs
+            }
             _ => &mut self.common.antisubs,
         }
     }
@@ -3433,7 +3445,10 @@ impl WinTinEngine {
 
     pub fn list_highs_mut(&mut self, ses_idx: Option<usize>) -> &mut TinList {
         match ses_idx {
-            Some(i) if i < self.sessions.len() => &mut self.sessions[i].highs,
+            Some(i) if i < self.sessions.len() => {
+                self.sessions[i].script_version = self.sessions[i].script_version.wrapping_add(1);
+                &mut self.sessions[i].highs
+            }
             _ => &mut self.common.highs,
         }
     }
@@ -3447,7 +3462,10 @@ impl WinTinEngine {
 
     pub fn list_vars_mut(&mut self, ses_idx: Option<usize>) -> &mut TinList {
         match ses_idx {
-            Some(i) if i < self.sessions.len() => &mut self.sessions[i].myvars,
+            Some(i) if i < self.sessions.len() => {
+                self.sessions[i].script_version = self.sessions[i].script_version.wrapping_add(1);
+                &mut self.sessions[i].myvars
+            }
             _ => &mut self.common.myvars,
         }
     }
@@ -3461,7 +3479,10 @@ impl WinTinEngine {
 
     pub fn list_pathdirs_mut(&mut self, ses_idx: Option<usize>) -> &mut TinList {
         match ses_idx {
-            Some(i) if i < self.sessions.len() => &mut self.sessions[i].pathdirs,
+            Some(i) if i < self.sessions.len() => {
+                self.sessions[i].script_version = self.sessions[i].script_version.wrapping_add(1);
+                &mut self.sessions[i].pathdirs
+            }
             _ => &mut self.common.pathdirs,
         }
     }
