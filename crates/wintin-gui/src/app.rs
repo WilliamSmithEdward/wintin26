@@ -1260,6 +1260,7 @@ impl WinTinApp {
                 .session_input_states
                 .remove(&ses_id)
                 .unwrap_or_default();
+            let is_primary_pane = is_popout || self.focused_session_id() == Some(ses_id);
             let input_actions = show_input_bar(
                 ui,
                 &self.engine,
@@ -1269,6 +1270,7 @@ impl WinTinApp {
                 &self.palette,
                 self.settings.font_size,
                 self.sidebar.show_profiles_modal,
+                is_primary_pane,
             );
             self.session_input_states.insert(ses_id, input_state);
             if !input_actions.is_empty() {
@@ -1452,6 +1454,7 @@ impl WinTinApp {
                 &self.palette,
                 self.settings.font_size,
                 self.sidebar.show_profiles_modal,
+                true,
             );
             self.input_state = input_state;
             self.handle_input_actions(None, None, input_actions);

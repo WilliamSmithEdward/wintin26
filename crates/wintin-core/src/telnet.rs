@@ -259,10 +259,12 @@ pub enum NetMessage {
     Error { session_name: String, message: String },
 }
 
-/// Live TCP connection handle backed by a dedicated reader thread.
+/// Live TCP connection handle backed by dedicated non-blocking reader and writer threads.
 pub struct TcpTransport {
-    writer: TcpStream,
+    socket: TcpStream,
+    write_tx: Option<Sender<Vec<u8>>>,
     _reader_thread: Option<JoinHandle<()>>,
+    _writer_thread: Option<JoinHandle<()>>,
 }
 
 impl TcpTransport {
@@ -306,6 +308,23 @@ impl TcpTransport {
 
         let _ = stream.set_nodelay(true);
         let mut reader = stream.try_clone()?;
+        let mut writer = stream.try_clone()?;
+
+        let (write_tx, write_rx) = mpsc::channel::<Vec<u8>>();
+        let writer_name = session_name.clone();
+        let writer_thread = thread::Builder::new()
+            .name(format!("wintin-tx-{writer_name}"))
+            .spawn(move || {
+                while let Ok(mut batch) = write_rx.recv() {
+                    // Coalesce any commands queued back-to-back into a single TCP_NODELAY write.
+                    while let Ok(more) = write_rx.try_recv() {
+                        batch.extend_from_slice(&more);
+                    }
+                    if writer.write_all(&batch).is_err() {
+                        break;
+                    }
+                }
+            })?;
 
         let reader_name = session_name.clone();
         let reader_thread = thread::Builder::new()
@@ -354,24 +373,50 @@ impl TcpTransport {
             })?;
 
         Ok(Self {
-            writer: stream,
+            socket: stream,
+            write_tx: Some(write_tx),
             _reader_thread: Some(reader_thread),
+            _writer_thread: Some(writer_thread),
         })
     }
 
     pub fn send_raw(&mut self, bytes: &[u8]) -> io::Result<()> {
-        self.writer.write_all(bytes)?;
-        self.writer.flush()
+        let tx = self
+            .write_tx
+            .as_ref()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "TCP writer closed"))?;
+        tx.send(bytes.to_vec())
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "TCP writer closed"))
     }
 
     pub fn send_line(&mut self, line: &str) -> io::Result<()> {
-        let mut payload = TelnetCodec::escape_outbound(line.as_bytes());
-        payload.extend_from_slice(b"\r\n");
-        self.send_raw(&payload)
+        let tx = self
+            .write_tx
+            .as_ref()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "TCP writer closed"))?;
+        let raw = line.as_bytes();
+        let payload = if raw.contains(&IAC) {
+            let mut escaped = TelnetCodec::escape_outbound(raw);
+            escaped.extend_from_slice(b"\r\n");
+            escaped
+        } else {
+            let mut buf = Vec::with_capacity(raw.len() + 2);
+            buf.extend_from_slice(raw);
+            buf.extend_from_slice(b"\r\n");
+            buf
+        };
+        tx.send(payload)
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "TCP writer closed"))
     }
 
     pub fn close(&mut self) {
-        let _ = self.writer.shutdown(Shutdown::Both);
+        // Drop the writer channel first so any already-queued commands (e.g. `quit`)
+        // flush to the socket before shutting down the connection.
+        self.write_tx.take();
+        if let Some(h) = self._writer_thread.take() {
+            let _ = h.join();
+        }
+        let _ = self.socket.shutdown(Shutdown::Both);
     }
 }
 

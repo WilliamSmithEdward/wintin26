@@ -30,6 +30,8 @@ pub struct InputBarState {
     pub draft_before_history: String,
     /// Per-input-bar history fallback (used when offline or before a session is open; index 0 = most recent).
     pub local_history: VecDeque<String>,
+    /// Timestamp of last edit/cursor move so the caret stays solid while actively typing.
+    pub last_edit_time: f64,
 
     // Tab completion cycling state
     pub tab_matches: Vec<String>,
@@ -64,11 +66,11 @@ impl InputBarState {
     }
 
     fn navigate_history(&mut self, engine: &WinTinEngine, ses_idx: Option<usize>, older: bool) {
-        let history_slice: Vec<String> = match ses_idx.and_then(|i| engine.sessions.get(i)) {
-            Some(ses) if !ses.history.is_empty() => ses.history.iter().cloned().collect(),
-            _ => self.local_history.iter().cloned().collect(),
+        let history: &VecDeque<String> = match ses_idx.and_then(|i| engine.sessions.get(i)) {
+            Some(ses) if !ses.history.is_empty() => &ses.history,
+            _ => &self.local_history,
         };
-        if history_slice.is_empty() {
+        if history.is_empty() {
             return;
         }
 
@@ -80,7 +82,7 @@ impl InputBarState {
             self.history_prefix = self.text.clone();
         }
 
-        let matching_indices: Vec<usize> = history_slice
+        let matching_indices: Vec<usize> = history
             .iter()
             .enumerate()
             .filter(|(_, h)| self.history_prefix.is_empty() || h.starts_with(&self.history_prefix))
@@ -106,7 +108,7 @@ impl InputBarState {
             if let Some(pos) = next_pos {
                 let real_idx = matching_indices[pos];
                 self.history_index = Some(real_idx);
-                self.text = history_slice[real_idx].clone();
+                self.text = history[real_idx].clone();
             }
         } else if let Some(cur) = self.history_index {
             let cur_pos = matching_indices.iter().position(|&i| i == cur).unwrap_or(0);
@@ -116,7 +118,7 @@ impl InputBarState {
             } else {
                 let real_idx = matching_indices[cur_pos - 1];
                 self.history_index = Some(real_idx);
-                self.text = history_slice[real_idx].clone();
+                self.text = history[real_idx].clone();
             }
         }
     }
@@ -269,6 +271,7 @@ pub fn show_input_bar(
     palette: &ThemePalette,
     font_size: f32,
     modal_open: bool,
+    is_primary_pane: bool,
 ) -> Vec<InputBarAction> {
     let mut actions = Vec::new();
     let password_mode = engine.is_password_mode_for(ses_idx);
@@ -477,22 +480,29 @@ pub fn show_input_bar(
         }
     } else if !modal_open && !ui.ctx().egui_wants_keyboard_input() {
         let mut pasted_text: Option<String> = None;
-        let (enter, up, down) = ui.input_mut(|i| {
-            let mut idx_to_remove = None;
-            for (idx, ev) in i.events.iter().enumerate() {
-                if let egui::Event::Paste(txt) = ev {
+        let mut typed_text = String::new();
+        let (enter, up, down, backspace) = ui.input_mut(|i| {
+            let no_mods = !i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.command;
+            i.events.retain(|ev| match ev {
+                egui::Event::Paste(txt) if is_primary_pane && pasted_text.is_none() => {
                     pasted_text = Some(txt.clone());
-                    idx_to_remove = Some(idx);
-                    break;
+                    false
                 }
-            }
-            if let Some(idx) = idx_to_remove {
-                i.events.remove(idx);
-            }
+                egui::Event::Text(txt) if is_primary_pane && no_mods && !txt.is_empty() => {
+                    typed_text.push_str(txt);
+                    false
+                }
+                _ => true,
+            });
             let enter = !state.text.is_empty() && i.consume_key(Modifiers::NONE, Key::Enter);
-            let up = !password_mode && i.consume_key(Modifiers::NONE, Key::ArrowUp);
-            let down = !password_mode && i.consume_key(Modifiers::NONE, Key::ArrowDown);
-            (enter, up, down)
+            let up = is_primary_pane && !password_mode && i.consume_key(Modifiers::NONE, Key::ArrowUp);
+            let down =
+                is_primary_pane && !password_mode && i.consume_key(Modifiers::NONE, Key::ArrowDown);
+            let backspace = is_primary_pane
+                && !state.text.is_empty()
+                && no_mods
+                && i.consume_key(Modifiers::NONE, Key::Backspace);
+            (enter, up, down, backspace)
         });
         if let Some(txt) = pasted_text {
             let cleaned = txt.replace("\r\n", "\n").replace('\r', "\n");
@@ -502,6 +512,19 @@ pub fn show_input_bar(
                 move_cursor_end = true;
                 state.request_focus = true;
             }
+        } else if !typed_text.is_empty() {
+            // Instant type-to-focus: first keystroke lands in the prompt with zero dropped chars.
+            state.text.push_str(&typed_text);
+            state.reset_tab_cycle();
+            state.history_index = None;
+            move_cursor_end = true;
+            state.request_focus = true;
+        } else if backspace {
+            state.text.pop();
+            state.reset_tab_cycle();
+            state.history_index = None;
+            move_cursor_end = true;
+            state.request_focus = true;
         } else if enter {
             // UIA automation path: `ValuePattern.SetValue("cmd")` without focusing, followed by Enter.
             submit_now = true;
@@ -521,6 +544,20 @@ pub fn show_input_bar(
     if insert_newline {
         state.text.push('\n');
         move_cursor_end = true;
+    }
+
+    // Apply cursor-to-end BEFORE TextEdit::show so recalled history, Tab completions,
+    // pastes, and type-to-focus paint the caret at the exact end on the SAME frame (0-frame lag).
+    let now_time = ui.ctx().input(|i| i.time);
+    if move_cursor_end {
+        state.last_edit_time = now_time;
+        let char_len = state.text.chars().count();
+        let mut edit_state = egui::TextEdit::load_state(ui.ctx(), input_id).unwrap_or_default();
+        let ccursor = egui::text::CCursor::new(char_len);
+        edit_state
+            .cursor
+            .set_char_range(Some(egui::text::CCursorRange::one(ccursor)));
+        edit_state.store(ui.ctx(), input_id);
     }
 
     let box_stroke = if is_focused && !modal_open {
@@ -587,10 +624,19 @@ pub fn show_input_bar(
         .inner;
     let response = te_output.response;
 
+    if response.changed() {
+        state.last_edit_time = now_time;
+        state.reset_tab_cycle();
+        if state.history_index.is_some() {
+            state.history_index = None;
+        }
+    }
+
     // Paint a crisp, vertically centered caret with a 2px gap at the end of the text.
-    if response.has_focus() && !modal_open {
-        let now = ui.ctx().input(|i| i.time);
-        let blink_on = ((now * 1.9) as i64) % 2 == 0 || response.changed();
+    // Stay solid for 500ms after any edit so active typing feels instant and steady.
+    if (response.has_focus() || state.request_focus) && !modal_open {
+        let elapsed_since_edit = (now_time - state.last_edit_time).max(0.0);
+        let blink_on = elapsed_since_edit < 0.5 || ((elapsed_since_edit * 1.9) as i64) % 2 == 0;
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(520));
         if blink_on {
             if let Some(range) = te_output.cursor_range {
@@ -620,6 +666,7 @@ pub fn show_input_bar(
     let box_click = ui.interact(box_rect, Id::unique((id_salt, "box_focus")), Sense::click());
     if !modal_open && box_click.clicked() {
         response.request_focus();
+        state.last_edit_time = now_time;
     }
 
     let acc_label = match session_name {
@@ -629,24 +676,6 @@ pub fn show_input_bar(
     ui.ctx().accesskit_node_builder(input_id, |node| {
         node.set_label(acc_label);
     });
-
-    if response.changed() {
-        state.reset_tab_cycle();
-        if state.history_index.is_some() {
-            state.history_index = None;
-        }
-    }
-
-    if move_cursor_end {
-        let char_len = state.text.chars().count();
-        if let Some(mut edit_state) = egui::TextEdit::load_state(ui.ctx(), input_id) {
-            let ccursor = egui::text::CCursor::new(char_len);
-            edit_state
-                .cursor
-                .set_char_range(Some(egui::text::CCursorRange::one(ccursor)));
-            edit_state.store(ui.ctx(), input_id);
-        }
-    }
 
     if state.request_focus && !modal_open {
         response.request_focus();
