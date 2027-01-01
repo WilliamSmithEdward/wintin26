@@ -412,6 +412,32 @@ fn gui_uia_automation_submission_profile_inheritance_and_session_isolation() {
     // ReDoS safety sanity check on pathological pattern
     let re = wintin_core::search::MiniRegex::compile("(a+)+b", false).unwrap();
     assert!(!re.is_match(&"a".repeat(40)));
+
+    // Clearing output must preserve monotonic `effective_seq` so `since=<seq>` never stalls.
+    let seq_before_clear = {
+        let ses = &harness.state().engine.sessions
+            [harness.state().engine.find_session_index("payne").unwrap()];
+        wintin_core::search::effective_seq(&ses.buffer)
+    };
+    set_query(&mut harness, &format!("since={seq_before_clear}"));
+    {
+        let idx = harness.state().engine.find_session_index("payne").unwrap();
+        harness.state_mut().engine.sessions[idx].buffer.clear();
+    }
+    harness
+        .state_mut()
+        .engine
+        .feed_mud_text("payne", "fresh line after clear\r\n");
+    harness.run_steps(2);
+    let post_clear_delta = harness
+        .get_by_label("Terminal output (payne)")
+        .value()
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        post_clear_delta.contains("fresh line after clear"),
+        "post_clear_delta={post_clear_delta}"
+    );
 }
 
 #[test]

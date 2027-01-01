@@ -190,6 +190,7 @@ impl ScreenBuffer {
     }
 
     pub fn clear(&mut self) {
+        self.purged_lines += self.lines.len() as u64;
         self.lines.clear();
         self.current_line = 0;
         self.insert_line = 0;
@@ -451,26 +452,26 @@ impl ScreenBuffer {
         let l1 = l1.min(last_valid);
         let l2 = l2.min(last_valid);
 
-        let mut out = String::new();
+        let cap: usize = (l1..=l2)
+            .map(|r| self.lines[r].plain.len() + 2)
+            .sum();
+        let mut out = String::with_capacity(cap);
         for row in l1..=l2 {
             let plain = &self.lines[row].plain;
-            let chars: Vec<char> = plain.chars().collect();
             let slice = if l1 == l2 {
-                let s = c1.min(chars.len());
-                let e = c2.min(chars.len());
-                &chars[s..e]
+                let s = char_to_byte_index(plain, c1);
+                let e = char_to_byte_index(plain, c2);
+                &plain[s..e]
             } else if row == l1 {
-                let s = c1.min(chars.len());
-                &chars[s..]
+                let s = char_to_byte_index(plain, c1);
+                &plain[s..]
             } else if row == l2 {
-                let e = c2.min(chars.len());
-                &chars[..e]
+                let e = char_to_byte_index(plain, c2);
+                &plain[..e]
             } else {
-                &chars[..]
+                plain.as_str()
             };
-            for &ch in slice {
-                out.push(ch);
-            }
+            out.push_str(slice);
             if row != l2 {
                 out.push_str("\r\n");
             }

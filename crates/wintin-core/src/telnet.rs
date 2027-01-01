@@ -311,7 +311,7 @@ impl TcpTransport {
         let reader_thread = thread::Builder::new()
             .name(format!("wintin-net-{reader_name}"))
             .spawn(move || {
-                let mut buf = [0u8; 4096];
+                let mut buf = [0u8; 16_384];
                 loop {
                     match reader.read(&mut buf) {
                         Ok(0) => {
