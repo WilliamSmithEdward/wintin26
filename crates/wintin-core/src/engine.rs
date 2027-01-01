@@ -8,7 +8,7 @@ use crate::action::{
     apply_captures, bind_alias_args, check_one_action_with_pattern, substitute_vars,
     substitute_vars_cow, test_action_pattern, ActionVars,
 };
-use crate::ansi::{split_window_switches, strip_ansi_cow};
+use crate::ansi::{has_window_switch, split_window_switches, strip_ansi_cow};
 use crate::config::{
     EngineConfig, MessageCategory, MAX_BPP_LINES, MAX_PARSE_DEPTH, MAX_PATH_LENGTH,
     PROMPT_FOR_PW_TEXT, VERSION_NUM,
@@ -1628,6 +1628,10 @@ impl WinTinEngine {
     }
 
     pub fn conio_for_session(&mut self, text: &str, ses_idx: Option<usize>) {
+        if !has_window_switch(text) {
+            self.echo_main(text, ses_idx);
+            return;
+        }
         let chunks = split_window_switches(text);
         for chunk in chunks {
             if chunk.window == WIN_MAIN {
@@ -1666,12 +1670,22 @@ impl WinTinEngine {
         if !self.puts_echoing {
             return;
         }
-        let line = format!("{text}\r\n");
-        if let Some(idx) = ses_idx {
-            self.conio_for_session(&line, Some(idx));
+        let target = ses_idx.or(self.active_session);
+        let needs_leading_nl = target
+            .and_then(|idx| self.sessions.get(idx))
+            .is_some_and(|ses| {
+                ses.prompt_unterminated
+                    && ses.buffer.current().is_some_and(|l| !l.plain.is_empty())
+            });
+        let line = if needs_leading_nl {
+            format!("\r\n{text}\r\n")
         } else {
-            self.conio_for_session(&line, self.active_session);
+            format!("{text}\r\n")
+        };
+        if let Some(idx) = target.filter(|&i| i < self.sessions.len()) {
+            self.sessions[idx].prompt_unterminated = false;
         }
+        self.conio_for_session(&line, target);
     }
 
     pub fn tintin_debug(&mut self, text: &str, ses_idx: Option<usize>) {

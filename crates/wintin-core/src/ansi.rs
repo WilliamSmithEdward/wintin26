@@ -361,6 +361,25 @@ pub struct WindowChunk {
 
 /// Parse WinTin's window-switch escape sequences (`\x1b[5Xm` and `\x1b[6Xm`)
 /// routed by `#highlight {51} ...` through `{69}`.
+/// Fast O(N) scan (zero heap allocations) checking whether `input` contains any
+/// WinTin child-window switch sequence (`\x1b[5Nm`, `\x1b[6Nm`, `\x1b[5N,`, `\x1b[6N,`).
+pub fn has_window_switch(input: &str) -> bool {
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    while i + 4 < bytes.len() {
+        if bytes[i] == 0x1b
+            && bytes[i + 1] == b'['
+            && (bytes[i + 2] == b'5' || bytes[i + 2] == b'6')
+            && bytes[i + 3].is_ascii_digit()
+            && (bytes[i + 4] == b'm' || bytes[i + 4] == b',')
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 pub fn split_window_switches(input: &str) -> Vec<WindowChunk> {
     let mut chunks = Vec::new();
     let bytes = input.as_bytes();
