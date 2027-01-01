@@ -231,8 +231,6 @@ pub fn show_terminal_viewport(
     if state.galley_cache_key != cache_key {
         state.galley_cache.clear();
         state.galley_cache_key = cache_key;
-    } else if state.galley_cache.len() > 512 {
-        state.galley_cache.clear();
     }
 
     let mono_font = FontId::monospace(font_size);
@@ -266,16 +264,9 @@ pub fn show_terminal_viewport(
     let total_h = (top_pad + content_rows_h).max(viewport_h);
     let exact_bottom = (total_h - viewport_h).max(0.0);
 
-    // Index search matches by row for O(1) lookup during visible-row painting.
-    let mut matches_by_row: HashMap<usize, Vec<(usize, usize, bool)>> = HashMap::new();
-    if state.search_open && !state.search_matches.is_empty() {
-        for (idx, m) in state.search_matches.iter().enumerate() {
-            matches_by_row
-                .entry(m.line)
-                .or_default()
-                .push((m.col_start, m.col_end, idx == state.search_current));
-        }
-    }
+    // Binary-search only visible search matches inside `show_viewport` (O(log M + visible))
+    // instead of allocating a full-buffer HashMap every frame.
+    let mut visible_row_matches: Vec<(usize, usize, bool)> = Vec::new();
 
     let selection_range = state.ordered_selection();
     let mut clicked_without_drag = false;
@@ -320,6 +311,30 @@ pub fn show_terminal_viewport(
         let last_row =
             (((viewport.max.y - top_pad).max(0.0) / row_height).ceil() as usize).min(total_rows);
 
+        // Sliding-window prune for galley cache: keep visible + nearby rows warm so
+        // scrolling never hits a full-cache-clear frame spike.
+        if state.galley_cache.len() > 768 {
+            let min_keep = buffer
+                .purged_lines()
+                .saturating_add(first_row as u64)
+                .saturating_sub(128);
+            let max_keep = buffer
+                .purged_lines()
+                .saturating_add(last_row as u64)
+                .saturating_add(128);
+            state
+                .galley_cache
+                .retain(|&abs_id, _| abs_id >= min_keep && abs_id <= max_keep);
+        }
+
+        let mut match_cursor = if state.search_open && !state.search_matches.is_empty() {
+            state
+                .search_matches
+                .partition_point(|m| m.line < first_row)
+        } else {
+            state.search_matches.len()
+        };
+
         for row_idx in first_row..last_row {
             let row_y = (canvas_rect.min.y + top_pad + row_idx as f32 * row_height).round();
             let rect = Rect::from_min_size(
@@ -351,6 +366,31 @@ pub fn show_terminal_viewport(
             let abs_line_id = buffer.purged_lines() + row_idx as u64;
             let cacheable = row_idx + 1 < total_rows;
 
+            visible_row_matches.clear();
+            if state.search_open {
+                while match_cursor < state.search_matches.len()
+                    && state.search_matches[match_cursor].line < row_idx
+                {
+                    match_cursor += 1;
+                }
+                while match_cursor < state.search_matches.len()
+                    && state.search_matches[match_cursor].line == row_idx
+                {
+                    let m = &state.search_matches[match_cursor];
+                    visible_row_matches.push((
+                        m.col_start,
+                        m.col_end,
+                        match_cursor == state.search_current,
+                    ));
+                    match_cursor += 1;
+                }
+            }
+            let row_matches = if visible_row_matches.is_empty() {
+                None
+            } else {
+                Some(&visible_row_matches)
+            };
+
             paint_terminal_line(
                 ui,
                 rect,
@@ -366,7 +406,7 @@ pub fn show_terminal_viewport(
                 row_height,
                 raw_ansi_mode,
                 selection_range,
-                matches_by_row.get(&row_idx),
+                row_matches,
                 &mut state.galley_cache,
             );
 

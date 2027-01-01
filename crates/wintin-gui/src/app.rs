@@ -252,6 +252,13 @@ impl WinTinApp {
         self.session_input_states
             .retain(|id, _| live_ids.contains(id));
         self.session_titles.retain(|id, _| live_ids.contains(id));
+        self.session_scripts.retain(|id, _| live_ids.contains(id));
+        self.session_surface_sizes
+            .retain(|id, _| live_ids.contains(id));
+        self.detached_sizes.retain(|id, _| live_ids.contains(id));
+        self.detached_positions.retain(|id, _| live_ids.contains(id));
+        self.detached_outer_rects
+            .retain(|id, _| live_ids.contains(id));
         self.session_uia_cache
             .retain(|id, _| live_ids.contains(id));
 
@@ -355,8 +362,9 @@ impl WinTinApp {
                     session_name,
                     message,
                 } => {
+                    let target_ses = self.engine.find_session_index(&session_name);
                     self.engine
-                        .tintin_puts(&format!("#Network error ({session_name}): {message}"), None);
+                        .tintin_puts(&format!("#Network error ({session_name}): {message}"), target_ses);
                 }
             }
         }
@@ -1230,7 +1238,7 @@ impl WinTinApp {
         };
         ui.scope_builder(egui::UiBuilder::new().max_rect(term_rect), |ui| {
             ui.set_clip_rect(term_rect);
-            self.auto_fit_wrap_width(ui);
+            self.auto_fit_wrap_width(ui, ses_idx);
             let mut view_state = self
                 .session_terminal_states
                 .remove(&ses_id)
@@ -1730,18 +1738,18 @@ impl WinTinApp {
         }
     }
 
-    fn auto_fit_wrap_width(&mut self, ui: &mut Ui) {
+    fn auto_fit_wrap_width(&mut self, ui: &mut Ui, ses_idx: usize) {
         if !self.settings.auto_wrap_viewport {
             return;
         }
         let mono = egui::FontId::monospace(self.settings.font_size);
         let cw = ui.fonts_mut(|f| f.glyph_width(&mono, 'W').max(7.0));
         let cols = (((ui.available_width() - 28.0) / cw).floor() as usize).clamp(40, 240);
-        if self.engine.config.wrap_length != cols {
+        if let Some(ses) = self.engine.sessions.get_mut(ses_idx) {
+            ses.telnet.terminal_cols = cols as u16;
+        }
+        if self.engine.active_session == Some(ses_idx) && self.engine.config.wrap_length != cols {
             self.engine.config.set_wrap_length(cols);
-            for ses in &mut self.engine.sessions {
-                ses.telnet.terminal_cols = cols as u16;
-            }
         }
     }
 
@@ -1848,11 +1856,11 @@ impl WinTinApp {
         if select_all {
             if let Some(id) = self.focused_session_id() {
                 if let Some(idx) = self.engine.find_session_by_id(id) {
-                    let buf = self.engine.sessions[idx].buffer.clone();
+                    let buf = &self.engine.sessions[idx].buffer;
                     self.session_terminal_states
                         .entry(id)
                         .or_default()
-                        .select_all(&buf);
+                        .select_all(buf);
                 }
             }
         }
