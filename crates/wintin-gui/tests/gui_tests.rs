@@ -340,9 +340,28 @@ fn gui_inspector_priority_can_be_cleared_and_charcoal_visuals_are_consistent() {
 fn dry_and_uia_architecture_invariants() {
     use wintin_gui::dock::{DockNode, DockState, SplitDir};
 
-    // 1. No legacy modal dialog or demo_mud source files exist (DRY single-sidebar architecture).
+    // 1. No legacy modal dialog or demo_mud source files exist, and all custom `egui::Frame::new()`
+    //    chrome builders are centralized exclusively inside `src/theme.rs` (DRY single source of truth).
     assert!(!std::path::Path::new("src/dialogs.rs").exists());
     assert!(!std::path::Path::new("src/demo_mud.rs").exists());
+    for entry in std::fs::read_dir("src").expect("read crates/wintin-gui/src") {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|s| s.to_str()) == Some("rs")
+            && path.file_name().and_then(|s| s.to_str()) != Some("theme.rs")
+        {
+            let src = std::fs::read_to_string(&path).unwrap();
+            assert!(
+                !src.contains("Frame::new("),
+                "{} must reuse shared frame builders from theme.rs instead of ad-hoc Frame::new()",
+                path.display()
+            );
+            assert!(
+                !src.contains(".small().monospace()"),
+                "{} must not chain .small().monospace() (egui 0.38 overwrites .small() size)",
+                path.display()
+            );
+        }
+    }
 
     // 2. End-to-end 3-level ScriptLayer inheritance execution in WinTinEngine:
     //    Global -> MUD (overrides Global) -> Character (overrides MUD and Global).

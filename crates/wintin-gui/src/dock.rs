@@ -549,6 +549,30 @@ pub struct TabPillResponse {
 /// Fixed width for every dock tab pill so tab strips stay visually uniform.
 pub const TAB_FIXED_WIDTH: f32 = 196.0;
 
+/// Uniform height for docked tab strips, Welcome header bar, and detached window tab bars.
+pub const TAB_BAR_HEIGHT: f32 = 38.0;
+
+/// Split `rect` into `(header_rect, body_rect)` and paint the unified tab-bar surface
+/// fill and crisp 1px bottom border separator.
+pub fn paint_tab_bar_chrome(ui: &mut Ui, rect: Rect, palette: &ThemePalette) -> (Rect, Rect) {
+    let header_rect = Rect::from_min_max(
+        rect.min,
+        Pos2::new(rect.max.x, (rect.min.y + TAB_BAR_HEIGHT).min(rect.max.y)),
+    );
+    let body_rect = Rect::from_min_max(Pos2::new(rect.min.x, header_rect.max.y), rect.max);
+
+    ui.painter()
+        .rect_filled(header_rect, 0.0, palette.surface_bg());
+    ui.painter().line_segment(
+        [
+            Pos2::new(header_rect.min.x, header_rect.max.y - 0.5),
+            Pos2::new(header_rect.max.x, header_rect.max.y - 0.5),
+        ],
+        Stroke::new(1.0, palette.border()),
+    );
+    (header_rect, body_rect)
+}
+
 /// Truncate `text` with `"..."` if its rendered width exceeds `max_width`.
 fn truncate_text_to_width(
     painter: &egui::Painter,

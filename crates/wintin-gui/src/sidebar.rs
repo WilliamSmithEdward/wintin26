@@ -7,8 +7,8 @@
 use crate::fonts::FONT_CHOICES;
 use crate::panels::{show_inspector_drawer, InspectorAction, InspectorState};
 use crate::storage::{AppSettings, CharacterProfile, LaunchSpec, MudProfile, ScriptLayer};
-use crate::theme::{primary_button, secondary_button, ThemePalette};
-use egui::{Margin, RichText, ScrollArea, Ui};
+use crate::theme::{modal_frame, primary_button, secondary_button, ThemePalette};
+use egui::{RichText, ScrollArea, Ui};
 use wintin_core::WinTinEngine;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -643,13 +643,7 @@ pub fn show_profiles_modal(
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
         .fixed_size(egui::Vec2::new(modal_w, modal_h))
-        .frame(
-            egui::Frame::new()
-                .fill(palette.panel_bg())
-                .stroke(egui::Stroke::new(1.0, palette.border()))
-                .corner_radius(egui::CornerRadius::same(8))
-                .inner_margin(Margin::same(16)),
-        )
+        .frame(modal_frame(palette))
         .show(ctx, |ui| {
             let body_h = (ui.available_height() - 42.0).max(200.0);
             ui.horizontal_top(|ui| {

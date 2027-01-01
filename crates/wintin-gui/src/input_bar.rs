@@ -2,10 +2,8 @@
 //! completion, Shift+Enter multi-line batching, password masking, WinTin `VK_*`
 //! key macros, and full Windows UIA / AccessKit automation support.
 
-use crate::theme::{primary_button, surface_frame, ThemePalette};
-use egui::{
-    Align2, CornerRadius, FontId, Id, Key, Margin, Modifiers, RichText, Stroke, Ui, Vec2,
-};
+use crate::theme::{chip, input_box_frame, primary_button, surface_frame, ThemePalette};
+use egui::{Align2, FontId, Id, Key, Margin, Modifiers, RichText, Ui, Vec2};
 use std::collections::VecDeque;
 use wintin_core::WinTinEngine;
 
@@ -378,19 +376,7 @@ pub fn show_input_bar(
     surface_frame(palette, Margin::symmetric(10, 6)).show(ui, |ui| {
         ui.horizontal_centered(|ui| {
             if password_mode {
-                egui::Frame::new()
-                    .fill(palette.elevated_bg())
-                    .stroke(Stroke::new(1.0, palette.border()))
-                    .corner_radius(CornerRadius::same(4))
-                    .inner_margin(Margin::symmetric(7, 3))
-                    .show(ui, |ui| {
-                        ui.label(
-                            RichText::new("Password")
-                                .small()
-                                .strong()
-                                .color(palette.muted_fg()),
-                        );
-                    });
+                chip(ui, "Password", palette.muted_fg(), palette);
             }
 
             let is_focused = ui.memory(|m| m.has_focus(input_id));
@@ -451,17 +437,7 @@ pub fn show_input_bar(
             let avail_w = (ui.available_width() - send_btn_width - 8.0).max(120.0);
             let is_multiline = !password_mode && state.text.contains('\n');
             let input_hint = if password_mode { "Password" } else { "" };
-            let box_stroke = if is_focused && !modal_open {
-                Stroke::new(1.3, egui::Color32::from_rgb(142, 146, 158))
-            } else {
-                Stroke::new(1.0, palette.border())
-            };
-
-            let response = egui::Frame::new()
-                .fill(palette.terminal_bg())
-                .stroke(box_stroke)
-                .corner_radius(CornerRadius::same(6))
-                .inner_margin(Margin::symmetric(10, 7))
+            let response = input_box_frame(palette, is_focused && !modal_open)
                 .show(ui, |ui| {
                     let inner_w = (avail_w - 20.0).max(80.0);
                     let font = FontId::monospace(font_size.clamp(12.5, 18.0));
@@ -568,7 +544,7 @@ pub fn show_input_bar(
             ui.horizontal_wrapped(|ui| {
                 for (idx, word) in state.tab_matches.iter().take(8).enumerate() {
                     let selected = idx == state.tab_index;
-                    let txt = RichText::new(word).small().monospace().color(if selected {
+                    let txt = RichText::new(word).small().color(if selected {
                         palette.terminal_fg()
                     } else {
                         palette.muted_fg()

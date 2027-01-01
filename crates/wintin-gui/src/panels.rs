@@ -1,8 +1,10 @@
 //! Collapsible Right-Side Inspector Drawer (`Ctrl+D`):
 //! Definitions Editor + Live Trigger Tester, BPP Smart Client, Debug/Map Log, Path.
 
-use crate::theme::{card_frame, primary_button, secondary_button, ThemePalette};
-use egui::{Color32, CornerRadius, Margin, RichText, ScrollArea, Stroke, Ui};
+use crate::theme::{
+    card_frame, chip, primary_button, secondary_button, terminal_frame, ThemePalette,
+};
+use egui::{Color32, CornerRadius, Margin, RichText, ScrollArea, Ui};
 use wintin_core::action::{apply_captures, test_action_pattern, ActionVars};
 use wintin_core::highlight::is_valid_highlight_spec;
 use wintin_core::variable::substitute_myvars_cow;
@@ -268,7 +270,7 @@ fn show_definitions_tab(
                             format!("{left} -> {right}")
                         };
                         if ui
-                            .selectable_label(selected, RichText::new(display).small().monospace())
+                            .selectable_label(selected, RichText::new(display).small())
                             .clicked()
                         {
                             state.selected_key = Some(left.clone());
@@ -660,23 +662,18 @@ fn show_path_tab(
 
     ui.label(RichText::new(format!("Steps ({})", ses.path.len())).small().strong());
     ui.add_space(4.0);
-    terminal_box(palette).show(ui, |ui| {
+    terminal_frame(palette, Margin::same(6), 5).show(ui, |ui| {
         if ses.path.is_empty() {
             ui.label(RichText::new("Empty").small().color(palette.muted_fg()));
         } else {
             ui.horizontal_wrapped(|ui| {
                 for (idx, step) in ses.path.iter().enumerate() {
-                    egui::Frame::new()
-                        .fill(palette.elevated_bg())
-                        .corner_radius(CornerRadius::same(4))
-                        .inner_margin(Margin::symmetric(6, 2))
-                        .show(ui, |ui| {
-                            ui.label(
-                                RichText::new(format!("{}. {}", idx + 1, step.left))
-                                    .small()
-                                    .monospace(),
-                            );
-                        });
+                    chip(
+                        ui,
+                        &format!("{}. {}", idx + 1, step.left),
+                        palette.terminal_fg(),
+                        palette,
+                    );
                 }
             });
         }
@@ -684,11 +681,7 @@ fn show_path_tab(
 }
 
 fn terminal_box(palette: &ThemePalette) -> egui::Frame {
-    egui::Frame::new()
-        .fill(palette.terminal_bg())
-        .stroke(Stroke::new(1.0, palette.border()))
-        .corner_radius(CornerRadius::same(5))
-        .inner_margin(Margin::same(6))
+    terminal_frame(palette, Margin::same(6), 5)
 }
 
 fn category_list(

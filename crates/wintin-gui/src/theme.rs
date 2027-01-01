@@ -312,6 +312,42 @@ pub fn surface_frame(palette: &ThemePalette, margin: Margin) -> egui::Frame {
         .inner_margin(margin)
 }
 
+pub fn panel_frame(palette: &ThemePalette, margin: Margin) -> egui::Frame {
+    egui::Frame::new()
+        .fill(palette.panel_bg())
+        .stroke(Stroke::new(1.0, palette.border()))
+        .inner_margin(margin)
+}
+
+pub fn terminal_frame(palette: &ThemePalette, margin: Margin, radius: u8) -> egui::Frame {
+    egui::Frame::new()
+        .fill(palette.terminal_bg())
+        .stroke(Stroke::new(1.0, palette.border()))
+        .corner_radius(CornerRadius::same(radius))
+        .inner_margin(margin)
+}
+
+pub fn input_box_frame(palette: &ThemePalette, focused: bool) -> egui::Frame {
+    let stroke = if focused {
+        Stroke::new(1.3, Color32::from_rgb(142, 146, 158))
+    } else {
+        Stroke::new(1.0, palette.border())
+    };
+    egui::Frame::new()
+        .fill(palette.terminal_bg())
+        .stroke(stroke)
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::symmetric(10, 7))
+}
+
+pub fn modal_frame(palette: &ThemePalette) -> egui::Frame {
+    egui::Frame::new()
+        .fill(palette.panel_bg())
+        .stroke(Stroke::new(1.0, palette.border()))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::same(16))
+}
+
 pub fn card_frame(palette: &ThemePalette) -> egui::Frame {
     egui::Frame::new()
         .fill(palette.panel_bg())

@@ -7,8 +7,8 @@
 //! - Per-session UIA / AccessKit nodes (`Command input`, `Send`, `Session status`, `Terminal output`)
 
 use crate::dock::{
-    draw_tab_pill, handle_splitter, paint_five_way_compass, DockNode, DockState, DropZone,
-    SplitDir, TabId,
+    draw_tab_pill, handle_splitter, paint_five_way_compass, paint_tab_bar_chrome, DockNode,
+    DockState, DropZone, SplitDir, TabId, TAB_BAR_HEIGHT,
 };
 use crate::fonts::configure_fonts;
 use crate::input_bar::{show_input_bar, InputBarAction, InputBarState};
@@ -19,7 +19,8 @@ use crate::sound::SoundPlayer;
 use crate::storage::{AppSettings, LaunchSpec};
 use crate::terminal_view::{show_terminal_viewport, TerminalAction, TerminalViewState};
 use crate::theme::{
-    apply_style, primary_button, sidebar_toggle_button, ThemePalette,
+    apply_style, panel_frame, primary_button, sidebar_toggle_button, surface_frame,
+    terminal_frame, ThemePalette,
 };
 use egui::{
     Color32, Context, CornerRadius, Id, Key, Margin, Modifiers, Pos2, Rect, RichText, Sense,
@@ -483,12 +484,7 @@ impl WinTinApp {
                 .default_size(80.0)
                 .min_size(48.0)
                 .max_size(200.0)
-                .frame(
-                    egui::Frame::new()
-                        .fill(self.palette.terminal_bg())
-                        .stroke(Stroke::new(1.0, self.palette.border()))
-                        .inner_margin(Margin::symmetric(10, 4)),
-                )
+                .frame(terminal_frame(&self.palette, Margin::symmetric(10, 4), 0))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(
@@ -529,12 +525,7 @@ impl WinTinApp {
                 .default_size(310.0)
                 .min_size(260.0)
                 .max_size(max_w)
-                .frame(
-                    egui::Frame::new()
-                        .fill(self.palette.panel_bg())
-                        .stroke(Stroke::new(1.0, self.palette.border()))
-                        .inner_margin(Margin::same(10)),
-                )
+                .frame(panel_frame(&self.palette, Margin::same(10)))
                 .show(ui, |ui| {
                     let actions = show_sidebar(
                         ui,
@@ -789,23 +780,7 @@ impl WinTinApp {
                 let is_top_left_leaf = (rect.min.x - workspace_origin.x).abs() < 2.0
                     && (rect.min.y - workspace_origin.y).abs() < 2.0;
 
-                // Pane header (draggable tab bar with clean bottom border separation)
-                let header_h = 38.0f32;
-                let header_rect = Rect::from_min_max(
-                    rect.min,
-                    Pos2::new(rect.max.x, (rect.min.y + header_h).min(rect.max.y)),
-                );
-                let body_rect = Rect::from_min_max(Pos2::new(rect.min.x, header_rect.max.y), rect.max);
-
-                ui.painter()
-                    .rect_filled(header_rect, 0.0, self.palette.surface_bg());
-                ui.painter().line_segment(
-                    [
-                        Pos2::new(header_rect.min.x, header_rect.max.y - 0.5),
-                        Pos2::new(header_rect.max.x, header_rect.max.y - 0.5),
-                    ],
-                    Stroke::new(1.0, self.palette.border()),
-                );
+                let (header_rect, body_rect) = paint_tab_bar_chrome(ui, rect, &self.palette);
 
                 ui.scope_builder(
                     egui::UiBuilder::new().max_rect(header_rect.shrink2(Vec2::new(8.0, 5.0))),
@@ -813,17 +788,7 @@ impl WinTinApp {
                         ui.horizontal_centered(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
                             if is_top_left_leaf {
-                                if sidebar_toggle_button(
-                                    ui,
-                                    self.settings.show_sidebar,
-                                    &self.palette,
-                                )
-                                .on_hover_text("Toggle Sidebar (Ctrl+B)")
-                                .clicked()
-                                {
-                                    self.settings.show_sidebar = !self.settings.show_sidebar;
-                                    self.save_settings_if_enabled();
-                                }
+                                self.render_sidebar_toggle(ui);
                             }
                             for (t_idx, tab) in tabs.iter().enumerate() {
                                 let is_active = t_idx == *active;
@@ -1046,42 +1011,37 @@ impl WinTinApp {
         }
     }
 
+    fn render_sidebar_toggle(&mut self, ui: &mut Ui) {
+        if sidebar_toggle_button(ui, self.settings.show_sidebar, &self.palette)
+            .on_hover_text("Toggle Sidebar (Ctrl+B)")
+            .clicked()
+        {
+            self.settings.show_sidebar = !self.settings.show_sidebar;
+            self.save_settings_if_enabled();
+        }
+    }
+
     fn show_welcome_workspace(&mut self, ui: &mut Ui) {
         let rect = ui.available_rect_before_wrap();
-        let header_h = 38.0f32;
-        let header_rect = Rect::from_min_max(
-            rect.min,
-            Pos2::new(rect.max.x, (rect.min.y + header_h).min(rect.max.y)),
-        );
+        let (header_rect, below_header) = paint_tab_bar_chrome(ui, rect, &self.palette);
         let input_h = 48.0f32;
         let welcome_rect = Rect::from_min_max(
-            Pos2::new(rect.min.x, header_rect.max.y),
-            Pos2::new(rect.max.x, (rect.max.y - input_h).max(header_rect.max.y)),
+            below_header.min,
+            Pos2::new(
+                below_header.max.x,
+                (below_header.max.y - input_h).max(below_header.min.y),
+            ),
         );
-        let input_rect =
-            Rect::from_min_max(Pos2::new(rect.min.x, welcome_rect.max.y), rect.max);
+        let input_rect = Rect::from_min_max(
+            Pos2::new(below_header.min.x, welcome_rect.max.y),
+            below_header.max,
+        );
 
-        // Inline `[| ]` sidebar toggle at the exact same y-position as the tab bar.
-        ui.painter()
-            .rect_filled(header_rect, 0.0, self.palette.surface_bg());
-        ui.painter().line_segment(
-            [
-                Pos2::new(header_rect.min.x, header_rect.max.y - 0.5),
-                Pos2::new(header_rect.max.x, header_rect.max.y - 0.5),
-            ],
-            Stroke::new(1.0, self.palette.border()),
-        );
         ui.scope_builder(
             egui::UiBuilder::new().max_rect(header_rect.shrink2(Vec2::new(8.0, 5.0))),
             |ui| {
                 ui.horizontal_centered(|ui| {
-                    if sidebar_toggle_button(ui, self.settings.show_sidebar, &self.palette)
-                        .on_hover_text("Toggle Sidebar (Ctrl+B)")
-                        .clicked()
-                    {
-                        self.settings.show_sidebar = !self.settings.show_sidebar;
-                        self.save_settings_if_enabled();
-                    }
+                    self.render_sidebar_toggle(ui);
                 });
             },
         );
@@ -1290,13 +1250,8 @@ impl WinTinApp {
 
                 // Clean draggable tab strip (no Dock / Disconnect buttons): drag tab back into main window to re-dock.
                 egui::Panel::top(format!("{salt}_top"))
-                    .exact_size(38.0)
-                    .frame(
-                        egui::Frame::new()
-                            .fill(self.palette.surface_bg())
-                            .stroke(Stroke::new(1.0, self.palette.border()))
-                            .inner_margin(Margin::symmetric(8, 5)),
-                    )
+                    .exact_size(TAB_BAR_HEIGHT)
+                    .frame(surface_frame(&self.palette, Margin::symmetric(8, 5)))
                     .show(ui, |ui| {
                         ui.horizontal_centered(|ui| {
                             let pill = draw_tab_pill(
