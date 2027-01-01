@@ -218,6 +218,36 @@ fn detect_physical_numpad_vk(key: Key) -> Option<(&'static str, &'static str)> {
     }
 }
 
+/// Drain queued AccessKit `SetValue` / `ReplaceSelectedText` events targeting `target_node`
+/// in arrival order. Returning `true` from `on_value` consumes the event; returning `false`
+/// leaves it in the egui input queue for downstream widgets.
+pub fn drain_accesskit_set_values(
+    ui: &mut Ui,
+    target_node: egui::accesskit::NodeId,
+    mut on_value: impl FnMut(&str) -> bool,
+) {
+    ui.input_mut(|i| {
+        i.events.retain(|ev| {
+            if let egui::Event::AccessKitActionRequest(req) = ev {
+                if req.target_node == target_node
+                    && matches!(
+                        req.action,
+                        egui::accesskit::Action::SetValue
+                            | egui::accesskit::Action::ReplaceSelectedText
+                    )
+                {
+                    if let Some(egui::accesskit::ActionData::Value(val)) = &req.data {
+                        if on_value(val) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            true
+        });
+    });
+}
+
 /// Compute the exact pixel height of the command input bar for `font_size` so
 /// the input box always has exact 8px equidistant margins on all four sides
 /// with zero bottom clipping at any font size or DPI.
@@ -369,39 +399,25 @@ pub fn show_input_bar(
     // submitted together in exact arrival order without dropping or waiting extra frames.
     let mut uia_submitted_lines: Option<Vec<String>> = None;
     if !modal_open {
-        let target_node = input_id.accesskit_id();
-        ui.input_mut(|i| {
-            let mut collected: Vec<String> = Vec::new();
-            i.events.retain(|ev| {
-                if let egui::Event::AccessKitActionRequest(req) = ev {
-                    if req.target_node == target_node
-                        && matches!(
-                            req.action,
-                            egui::accesskit::Action::SetValue
-                                | egui::accesskit::Action::ReplaceSelectedText
-                        )
-                    {
-                        if let Some(egui::accesskit::ActionData::Value(val)) = &req.data {
-                            if val.contains('\n') || val.contains('\r') {
-                                for line in val
-                                    .replace("\r\n", "\n")
-                                    .replace('\r', "\n")
-                                    .trim_end_matches('\n')
-                                    .split('\n')
-                                {
-                                    collected.push(line.to_string());
-                                }
-                                return false;
-                            }
-                        }
-                    }
+        let mut collected: Vec<String> = Vec::new();
+        drain_accesskit_set_values(ui, input_id.accesskit_id(), |val| {
+            if val.contains('\n') || val.contains('\r') {
+                for line in val
+                    .replace("\r\n", "\n")
+                    .replace('\r', "\n")
+                    .trim_end_matches('\n')
+                    .split('\n')
+                {
+                    collected.push(line.to_string());
                 }
                 true
-            });
-            if !collected.is_empty() {
-                uia_submitted_lines = Some(collected);
+            } else {
+                false
             }
         });
+        if !collected.is_empty() {
+            uia_submitted_lines = Some(collected);
+        }
     }
 
     let bar_rect = ui.max_rect();

@@ -11,7 +11,9 @@ use crate::dock::{
     DockState, DropZone, SplitDir, TabId,
 };
 use crate::fonts::configure_fonts;
-use crate::input_bar::{input_bar_height, show_input_bar, InputBarAction, InputBarState};
+use crate::input_bar::{
+    drain_accesskit_set_values, input_bar_height, show_input_bar, InputBarAction, InputBarState,
+};
 use crate::sidebar::{
     show_profiles_modal, show_sidebar, ProfileSelection, SidebarAction, SidebarState,
 };
@@ -143,7 +145,8 @@ pub struct WinTinApp {
     net_tx: Sender<NetMessage>,
     net_rx: Receiver<NetMessage>,
     egui_ctx: Option<Context>,
-    detached_vp_ids: Arc<Mutex<Vec<ViewportId>>>,
+    detached_vp_ids: Arc<Mutex<HashMap<String, ViewportId>>>,
+    last_dock_sync_key: (Vec<(u64, bool)>, u16),
 }
 
 impl WinTinApp {
@@ -232,7 +235,8 @@ impl WinTinApp {
             net_tx,
             net_rx,
             egui_ctx,
-            detached_vp_ids: Arc::new(Mutex::new(Vec::new())),
+            detached_vp_ids: Arc::new(Mutex::new(HashMap::new())),
+            last_dock_sync_key: (Vec::new(), 0),
         }
     }
 
@@ -259,6 +263,22 @@ impl WinTinApp {
 
     /// Ensure dock tabs stay synchronized with live sessions and open child windows.
     pub fn sync_dock_tabs(&mut self) {
+        let mut child_mask = 0u16;
+        for w in self.engine.windows.iter().filter(|w| w.open && w.id >= 1 && w.id <= 9) {
+            child_mask |= 1u16 << w.id;
+        }
+        let unchanged = self.last_dock_sync_key.1 == child_mask
+            && self.last_dock_sync_key.0.len() == self.engine.sessions.len()
+            && self
+                .last_dock_sync_key
+                .0
+                .iter()
+                .zip(self.engine.sessions.iter())
+                .all(|(&(id, det), s)| id == s.id && det == self.detached_sessions.contains(&s.id));
+        if unchanged {
+            return;
+        }
+
         let live_ids: BTreeSet<u64> = self.engine.sessions.iter().map(|s| s.id).collect();
         self.detached_sessions.retain(|id| live_ids.contains(id));
         self.session_terminal_states
@@ -277,10 +297,20 @@ impl WinTinApp {
             .retain(|id, _| live_ids.contains(id));
         if let Ok(mut vps) = self.detached_vp_ids.lock() {
             vps.clear();
-            for &id in &self.detached_sessions {
-                vps.push(ViewportId::from_hash_of(("wintin_detached_session", id)));
+            for s in &self.engine.sessions {
+                if self.detached_sessions.contains(&s.id) {
+                    vps.insert(s.name.clone(), detached_viewport_id(s.id));
+                }
             }
         }
+        self.last_dock_sync_key = (
+            self.engine
+                .sessions
+                .iter()
+                .map(|s| (s.id, self.detached_sessions.contains(&s.id)))
+                .collect(),
+            child_mask,
+        );
 
         // Remove dock tabs for closed or detached sessions, and closed child windows.
         for tab in self.dock.all_tabs() {
@@ -408,12 +438,13 @@ impl WinTinApp {
                     port,
                 } => {
                     let detached_vps = self.detached_vp_ids.clone();
+                    let wake_session = session_name.clone();
                     let wake: Option<Box<dyn Fn() + Send + 'static>> =
                         self.egui_ctx.clone().map(|ctx| {
                             Box::new(move || {
                                 ctx.request_repaint();
                                 if let Ok(vps) = detached_vps.lock() {
-                                    for &vp in vps.iter() {
+                                    if let Some(&vp) = vps.get(&wake_session) {
                                         ctx.request_repaint_of(vp);
                                     }
                                 }
@@ -1474,7 +1505,7 @@ impl WinTinApp {
                 .cloned()
                 .unwrap_or_else(|| ses_name.clone());
             let title = format!("WinTin26 - {disp_title} ({ses_host}:{ses_port})");
-            let vp_id = ViewportId::from_hash_of(("wintin_detached_session", ses_id));
+            let vp_id = detached_viewport_id(ses_id);
 
             let inner_size = self
                 .detached_sizes
@@ -2017,28 +2048,12 @@ fn expose_session_uia_nodes(
     // delta reads, or selective `find=` / `regex=` searches (all lines by default or
     // `last=<X>`) via `ValuePattern.SetValue` on `Output tail lines (<name>)`.
     // Drain all queued SetValue requests for this node and apply the latest one.
-    let target_tail_node = tail_lines_id.accesskit_id();
     let mut new_query: Option<UiaOutputQuery> = None;
-    ui.input_mut(|i| {
-        i.events.retain(|ev| {
-            if let egui::Event::AccessKitActionRequest(req) = ev {
-                if req.target_node == target_tail_node
-                    && matches!(
-                        req.action,
-                        egui::accesskit::Action::SetValue
-                            | egui::accesskit::Action::ReplaceSelectedText
-                    )
-                {
-                    if let Some(egui::accesskit::ActionData::Value(val)) = &req.data {
-                        if let Some(parsed) = UiaOutputQuery::parse(val) {
-                            new_query = Some(parsed);
-                        }
-                        return false;
-                    }
-                }
-            }
-            true
-        });
+    drain_accesskit_set_values(ui, tail_lines_id.accesskit_id(), |val| {
+        if let Some(parsed) = UiaOutputQuery::parse(val) {
+            new_query = Some(parsed);
+        }
+        true
     });
 
     if let Some(q) = new_query {
@@ -2159,6 +2174,10 @@ fn expose_session_uia_nodes(
         node.set_value(cache.panel_transcript.as_str());
         node.set_read_only();
     });
+}
+
+fn detached_viewport_id(ses_id: u64) -> ViewportId {
+    ViewportId::from_hash_of(("wintin_detached_session", ses_id))
 }
 
 fn expose_console_uia_node(ui: &mut Ui, buf: &ScreenBuffer, salt: &str) {

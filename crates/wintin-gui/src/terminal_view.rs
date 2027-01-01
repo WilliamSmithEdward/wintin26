@@ -179,11 +179,29 @@ impl TerminalViewState {
         let prev_total = self.last_seen_purged + self.last_seen_lines as u64;
         if buf.purged_lines() != self.last_seen_purged {
             let delta = buf.purged_lines().saturating_sub(self.last_seen_purged) as usize;
-            if let Some(a) = &mut self.selection_anchor {
-                a.line = a.line.saturating_sub(delta);
-            }
-            if let Some(h) = &mut self.selection_head {
-                h.line = h.line.saturating_sub(delta);
+            self.last_top_row = self.last_top_row.saturating_sub(delta);
+            match (&mut self.selection_anchor, &mut self.selection_head) {
+                (Some(a), Some(h)) if a.line < delta && h.line < delta => {
+                    self.clear_selection();
+                }
+                (anchor, head) => {
+                    if let Some(a) = anchor {
+                        if a.line < delta {
+                            a.line = 0;
+                            a.col = 0;
+                        } else {
+                            a.line -= delta;
+                        }
+                    }
+                    if let Some(h) = head {
+                        if h.line < delta {
+                            h.line = 0;
+                            h.col = 0;
+                        } else {
+                            h.line -= delta;
+                        }
+                    }
+                }
             }
             self.last_seen_purged = buf.purged_lines();
         }
@@ -512,8 +530,9 @@ pub fn show_terminal_viewport(
     }
 
     // Copy active terminal selection on Ctrl+C / Event::Copy in both main tabs
-    // and detached OS windows (works without relying on root-window shortcuts).
-    if state.has_selection() && !state.search_open {
+    // and detached OS windows, without stealing Ctrl+C from a focused TextEdit
+    // (such as Command input or the Ctrl+F search box).
+    if state.has_selection() && !state.search_open && !ui.ctx().egui_wants_keyboard_input() {
         let copy_pressed = ui.input_mut(|i| {
             let mut had_copy = false;
             i.events.retain(|ev| {
