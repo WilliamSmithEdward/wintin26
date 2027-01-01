@@ -77,7 +77,8 @@ pub struct WinTinApp {
     pub detached_sessions: BTreeSet<u64>,
     pub detached_positions: HashMap<u64, Pos2>,
     pub detached_outer_rects: HashMap<u64, Rect>,
-    pub detached_drag: Option<(u64, Pos2)>,
+    /// `(ses_id, global_cursor_anchor, is_over_main_window)` while dragging a popped-out OS window.
+    pub detached_drag: Option<(u64, Pos2, bool)>,
     pub detached_drop_target: Option<(u64, DropZone)>,
     pub main_inner_rect: Option<Rect>,
     pub input_state: InputBarState,
@@ -641,15 +642,32 @@ impl WinTinApp {
 
         // 4. Central Panel: Recursive Split-Pane Dock Workspace OR Welcome View
         //    (The `[| ]` sidebar toggle lives inline in the top-left tab strip.)
+        let cancel_drag = ctx.input(|i| i.key_pressed(Key::Escape))
+            || (!self.headless_mode && is_escape_pressed_os())
+            || self.sidebar.show_profiles_modal;
+        if cancel_drag {
+            self.dock.dragging_tab = None;
+            self.detached_drag = None;
+            self.detached_drop_target = None;
+        }
+
         self.detached_drop_target = None;
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ui, |ui| {
                 let area = ui.available_rect_before_wrap();
-                let detached_local_pos = self.detached_drag.and_then(|(ses_id, global_pos)| {
-                    let main_min = self.main_inner_rect?.min;
-                    Some((ses_id, Pos2::new(global_pos.x - main_min.x, global_pos.y - main_min.y)))
-                });
+                let detached_local_pos =
+                    self.detached_drag
+                        .and_then(|(ses_id, global_pos, over_main)| {
+                            if !over_main {
+                                return None;
+                            }
+                            let main_min = self.main_inner_rect?.min;
+                            Some((
+                                ses_id,
+                                Pos2::new(global_pos.x - main_min.x, global_pos.y - main_min.y),
+                            ))
+                        });
 
                 if self.dock.is_empty() {
                     self.show_welcome_workspace(ui);
@@ -697,28 +715,30 @@ impl WinTinApp {
                     if let Some((src, tab, dst, zone)) = pending_drop {
                         self.dock.drop_tab(src, tab, dst, zone);
                         self.dock.dragging_tab = None;
-                    } else if !ui.input(|i| i.pointer.primary_down()) {
+                    } else if !self.is_primary_button_held(&ctx) {
                         // Tear off a session tab into a detached OS window when dropped outside the main window.
-                        if let Some((_src, TabId::Session(ses_id))) = self.dock.dragging_tab.take() {
-                            let (outside, global_cursor) = self.is_cursor_outside_main(&ctx);
-                            if outside {
-                                if let Some(gp) = global_cursor {
-                                    self.detached_positions.insert(
-                                        ses_id,
-                                        Pos2::new(gp.x - 120.0, gp.y - 24.0),
-                                    );
-                                } else if let (Some(main_rect), Some(p)) =
-                                    (self.main_inner_rect, ui.input(|i| i.pointer.latest_pos()))
-                                {
-                                    self.detached_positions.insert(
-                                        ses_id,
-                                        Pos2::new(
-                                            main_rect.min.x + p.x - 120.0,
-                                            main_rect.min.y + p.y - 24.0,
-                                        ),
-                                    );
+                        if let Some((_src, tab)) = self.dock.dragging_tab.take() {
+                            if let TabId::Session(ses_id) = tab {
+                                let (outside, global_cursor) = self.is_cursor_outside_main(&ctx);
+                                if outside {
+                                    if let Some(gp) = global_cursor {
+                                        self.detached_positions.insert(
+                                            ses_id,
+                                            Pos2::new(gp.x - 120.0, gp.y - 24.0),
+                                        );
+                                    } else if let (Some(main_rect), Some(p)) =
+                                        (self.main_inner_rect, ui.input(|i| i.pointer.latest_pos()))
+                                    {
+                                        self.detached_positions.insert(
+                                            ses_id,
+                                            Pos2::new(
+                                                main_rect.min.x + p.x - 120.0,
+                                                main_rect.min.y + p.y - 24.0,
+                                            ),
+                                        );
+                                    }
+                                    pending_detach = Some(ses_id);
                                 }
-                                pending_detach = Some(ses_id);
                             }
                         }
                     }
@@ -751,7 +771,7 @@ impl WinTinApp {
                     Stroke::new(2.0, self.palette.highlight_border()),
                     egui::StrokeKind::Inside,
                 );
-            } else if let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) {
+            } else if let Some(pos) = self.live_main_cursor_pos(&ctx) {
                 let (label, _, _) = self.tab_display_info(drag_tab);
                 let layer = ctx.layer_painter(egui::LayerId::new(
                     egui::Order::Tooltip,
@@ -990,16 +1010,24 @@ impl WinTinApp {
                     });
                 }
 
-                // 5-way Drag Compass overlay when dragging a tab, or full-edge drop preview
-                // when dragging a popped-out OS window back over this pane.
+                // 5-way Drag Compass overlay when dragging a tab inside the main window,
+                // or full-edge drop preview when dragging a popped-out OS window back over this pane.
                 if let Some((src_leaf, drag_tab)) = self.dock.dragging_tab.clone() {
-                    if let Some(pointer) = ui.input(|i| i.pointer.hover_pos()) {
-                        if body_rect.contains(pointer) {
-                            let hovered_zone =
-                                paint_five_way_compass(ui, body_rect, pointer, &self.palette, true);
-                            if ui.input(|i| i.pointer.primary_released()) {
-                                if let Some(zone) = hovered_zone {
-                                    *pending_drop = Some((src_leaf, drag_tab, leaf_id, zone));
+                    let (outside, _) = self.is_cursor_outside_main(ctx);
+                    if !outside {
+                        if let Some(pointer) = self.live_main_cursor_pos(ctx) {
+                            if body_rect.contains(pointer) {
+                                let hovered_zone = paint_five_way_compass(
+                                    ui,
+                                    body_rect,
+                                    pointer,
+                                    &self.palette,
+                                    true,
+                                );
+                                if !self.is_primary_button_held(ctx) {
+                                    if let Some(zone) = hovered_zone {
+                                        *pending_drop = Some((src_leaf, drag_tab, leaf_id, zone));
+                                    }
                                 }
                             }
                         }
@@ -1326,29 +1354,46 @@ impl WinTinApp {
 
                 // Track dragging this popped-out OS window by its native titlebar back over
                 // the main window using the live OS cursor position for effortless edge/center docking.
-                if let Some(outer) = vp_ctx.input(|i| i.viewport().outer_rect) {
+                let esc_cancel = vp_ctx.input(|i| i.key_pressed(Key::Escape))
+                    || (!self.headless_mode && is_escape_pressed_os());
+                if esc_cancel {
+                    if self
+                        .detached_drag
+                        .is_some_and(|(drag_id, _, _)| drag_id == ses_id)
+                    {
+                        self.detached_drag = None;
+                        self.detached_drop_target = None;
+                        ctx.request_repaint();
+                    }
+                } else if let Some(outer) = vp_ctx.input(|i| i.viewport().outer_rect) {
                     let prev = self.detached_outer_rects.insert(ses_id, outer);
-                    let moved = prev.is_some_and(|p| (p.min - outer.min).length_sq() > 1.0);
+                    // Only treat position changes with unchanged size as a titlebar move
+                    // (resizing from the top/left border must never trigger drag-to-dock).
+                    let moved = prev.is_some_and(|p| {
+                        (p.min - outer.min).length_sq() > 1.0
+                            && (p.size() - outer.size()).length_sq() < 1.0
+                    });
                     let lmb_down = is_primary_mouse_down();
                     let ppp = ctx.pixels_per_point().max(0.5);
                     let anchor = get_global_cursor_pos(ppp)
                         .unwrap_or_else(|| Pos2::new(outer.center().x, outer.min.y + 16.0));
                     let was_dragging = self
                         .detached_drag
-                        .is_some_and(|(drag_id, _)| drag_id == ses_id);
+                        .is_some_and(|(drag_id, _, _)| drag_id == ses_id);
 
                     if (moved || was_dragging) && lmb_down {
-                        if main_rect.is_some_and(|mr| mr.contains(anchor)) {
-                            self.detached_drag = Some((ses_id, anchor));
-                            ctx.request_repaint();
-                        } else if was_dragging {
-                            self.detached_drag = None;
-                            ctx.request_repaint();
+                        let over_main = main_rect.is_some_and(|mr| mr.contains(anchor));
+                        self.detached_drag = Some((ses_id, anchor, over_main));
+                        if !over_main {
+                            self.detached_drop_target = None;
                         }
+                        ctx.request_repaint();
                     } else if was_dragging && !lmb_down {
-                        if let Some((_, last_anchor)) = self.detached_drag.take() {
-                            if main_rect.is_some_and(|mr| mr.contains(last_anchor)) {
+                        if let Some((_, _, over_main)) = self.detached_drag.take() {
+                            if over_main {
                                 should_dock = true;
+                            } else {
+                                self.detached_drop_target = None;
                             }
                         }
                         ctx.request_repaint();
@@ -1356,9 +1401,9 @@ impl WinTinApp {
                 }
 
                 let salt = format!("detached_ses_{ses_id}");
-                let docking_now = self.detached_drag.is_some_and(|(drag_id, anchor)| {
-                    drag_id == ses_id && main_rect.is_some_and(|mr| mr.contains(anchor))
-                });
+                let docking_now = self
+                    .detached_drag
+                    .is_some_and(|(drag_id, _, over_main)| drag_id == ses_id && over_main);
                 egui::CentralPanel::default()
                     .frame(egui::Frame::NONE)
                     .show(ui, |ui| {
@@ -1381,6 +1426,13 @@ impl WinTinApp {
             });
 
             if should_close {
+                if self
+                    .detached_drag
+                    .is_some_and(|(drag_id, _, _)| drag_id == ses_id)
+                {
+                    self.detached_drag = None;
+                    self.detached_drop_target = None;
+                }
                 self.auto_save_session_script(ses_id);
                 self.session_scripts.remove(&ses_id);
                 self.detached_sessions.remove(&ses_id);
@@ -1680,14 +1732,40 @@ impl WinTinApp {
         }
     }
 
+    /// Check whether the primary mouse button is currently held (using OS ground truth
+    /// on live Windows so mouse-up outside the client area is never missed).
+    fn is_primary_button_held(&self, ctx: &Context) -> bool {
+        if !self.headless_mode && cfg!(windows) {
+            is_primary_mouse_down()
+        } else {
+            ctx.input(|i| i.pointer.primary_down())
+        }
+    }
+
+    /// Return the pointer position in main-window logical coordinates (using live OS
+    /// cursor coordinates when available so drag-out-then-back-in never stalls).
+    fn live_main_cursor_pos(&self, ctx: &Context) -> Option<Pos2> {
+        if !self.headless_mode {
+            if let (Some(main_rect), Some(gp)) = (
+                self.main_inner_rect,
+                get_global_cursor_pos(ctx.pixels_per_point()),
+            ) {
+                return Some(Pos2::new(gp.x - main_rect.min.x, gp.y - main_rect.min.y));
+            }
+        }
+        ctx.input(|i| i.pointer.hover_pos())
+    }
+
     /// Check whether the pointer is currently outside the main OS window (using live
     /// OS cursor coordinates when available, with an egui fallback for headless tests).
     fn is_cursor_outside_main(&self, ctx: &Context) -> (bool, Option<Pos2>) {
-        if let (Some(main_rect), Some(gp)) = (
-            self.main_inner_rect,
-            get_global_cursor_pos(ctx.pixels_per_point()),
-        ) {
-            return (!main_rect.shrink(4.0).contains(gp), Some(gp));
+        if !self.headless_mode {
+            if let (Some(main_rect), Some(gp)) = (
+                self.main_inner_rect,
+                get_global_cursor_pos(ctx.pixels_per_point()),
+            ) {
+                return (!main_rect.shrink(4.0).contains(gp), Some(gp));
+            }
         }
         let hover = ctx.input(|i| i.pointer.hover_pos());
         let latest = ctx.input(|i| i.pointer.latest_pos());
@@ -1862,6 +1940,17 @@ fn is_primary_mouse_down() -> bool {
 
 #[cfg(not(windows))]
 fn is_primary_mouse_down() -> bool {
+    false
+}
+
+#[cfg(windows)]
+fn is_escape_pressed_os() -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE};
+    unsafe { (GetAsyncKeyState(VK_ESCAPE as i32) as u16 & 0x8000) != 0 }
+}
+
+#[cfg(not(windows))]
+fn is_escape_pressed_os() -> bool {
     false
 }
 

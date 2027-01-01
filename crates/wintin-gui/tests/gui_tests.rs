@@ -206,9 +206,19 @@ fn gui_dock_five_way_splitting_stacking_and_profiles_modal() {
     harness.run_steps(2);
     assert!(!harness.state().sidebar.show_profiles_modal);
 
-    // Stack Lucia back with Payne via Center drop!
+    // Pressing Escape during a tab drag or detached-window drag cancels cleanly
+    // without popping out or leaving stuck drag/drop state.
     let lucia_leaf = harness.state().dock.focused_leaf;
-    let _ = (id1, lucia_leaf);
+    harness.state_mut().dock.dragging_tab = Some((lucia_leaf, TabId::Session(id2)));
+    harness.state_mut().detached_drag = Some((id2, egui::Pos2::new(200.0, 200.0), true));
+    harness.state_mut().detached_drop_target = Some((leaf, DropZone::Right));
+    harness.key_press(Key::Escape);
+    harness.run_steps(2);
+    assert!(harness.state().dock.dragging_tab.is_none());
+    assert!(harness.state().detached_drag.is_none());
+    assert!(harness.state().detached_drop_target.is_none());
+    assert!(!harness.state().detached_sessions.contains(&id2));
+    let _ = id1;
 
     drop(harness);
     let _ = stop_tx.send(());
