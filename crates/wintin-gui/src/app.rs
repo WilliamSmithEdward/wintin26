@@ -11,7 +11,7 @@ use crate::dock::{
     DockState, DropZone, SplitDir, TabId,
 };
 use crate::fonts::configure_fonts;
-use crate::input_bar::{show_input_bar, InputBarAction, InputBarState};
+use crate::input_bar::{input_bar_height, show_input_bar, InputBarAction, InputBarState};
 use crate::sidebar::{
     show_profiles_modal, show_sidebar, ProfileSelection, SidebarAction, SidebarState,
 };
@@ -35,9 +35,6 @@ use wintin_core::{EngineEvent, ScreenBuffer, WinTinEngine, WIN_INPUT, WIN_MAIN};
 
 /// Maximum plain-text lines exposed via each session's UIA `Terminal output` node.
 const UIA_TRANSCRIPT_TAIL_LINES: usize = 80;
-
-/// Uniform height for the bottom command input bar (8px equidistant margin on all 4 sides).
-const INPUT_BAR_HEIGHT: f32 = 50.0;
 
 #[derive(Debug, Clone, Default)]
 struct UiaSessionCache {
@@ -948,7 +945,7 @@ impl WinTinApp {
         self.engine.sessions[ses_idx].unread_lines = 0;
         let ses_name = self.engine.sessions[ses_idx].name.clone();
         let rect = ui.max_rect();
-        let input_h = INPUT_BAR_HEIGHT;
+        let input_h = input_bar_height(ui, self.settings.font_size);
         let term_rect = Rect::from_min_max(
             rect.min,
             Pos2::new(rect.max.x, (rect.max.y - input_h).max(rect.min.y)),
@@ -1075,7 +1072,7 @@ impl WinTinApp {
     fn show_welcome_workspace(&mut self, ui: &mut Ui) {
         let rect = ui.available_rect_before_wrap();
         let (header_rect, below_header) = paint_tab_bar_chrome(ui, rect, &self.palette);
-        let input_h = INPUT_BAR_HEIGHT;
+        let input_h = input_bar_height(ui, self.settings.font_size);
         let welcome_rect = Rect::from_min_max(
             below_header.min,
             Pos2::new(

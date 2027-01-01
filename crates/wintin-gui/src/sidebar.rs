@@ -83,28 +83,6 @@ fn show_profiles_tree(
             }
             changed = true;
         }
-        let selected_mud = match state.profile_sel {
-            ProfileSelection::Mud(m) | ProfileSelection::Character(m, _) => Some(m),
-            ProfileSelection::Global => None,
-        };
-        if ui
-            .add_enabled(selected_mud.is_some(), button("+ Character"))
-            .clicked()
-        {
-            if let Some(m) = selected_mud.filter(|&i| i < settings.profiles.len()) {
-                let chars = &mut settings.profiles[m].characters;
-                chars.push(CharacterProfile {
-                    name: format!("Char{}", chars.len() + 1),
-                    layer: ScriptLayer::default(),
-                });
-                let sel = ProfileSelection::Character(m, chars.len() - 1);
-                state.profile_sel = sel;
-                if open_modal_on_click {
-                    actions.push(SidebarAction::OpenProfilesModal(sel));
-                }
-                changed = true;
-            }
-        }
     });
     ui.add_space(6.0);
 

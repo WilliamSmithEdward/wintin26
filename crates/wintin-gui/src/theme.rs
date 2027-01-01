@@ -368,19 +368,6 @@ pub fn terminal_frame(palette: &ThemePalette, margin: Margin, radius: u8) -> egu
         .inner_margin(margin)
 }
 
-pub fn input_box_frame(palette: &ThemePalette, focused: bool) -> egui::Frame {
-    let stroke = if focused {
-        Stroke::new(2.0, palette.highlight_border())
-    } else {
-        Stroke::new(1.0, palette.border())
-    };
-    egui::Frame::new()
-        .fill(palette.terminal_bg())
-        .stroke(stroke)
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(Margin::symmetric(10, 6))
-}
-
 pub fn modal_frame(palette: &ThemePalette) -> egui::Frame {
     egui::Frame::new()
         .fill(palette.panel_bg())
