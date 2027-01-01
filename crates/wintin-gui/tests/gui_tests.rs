@@ -682,7 +682,7 @@ fn dry_and_uia_architecture_invariants() {
     for (name, src) in [("sidebar.rs", &sidebar_src), ("terminal_view.rs", &term_src)] {
         assert!(
             !src.contains("TextEdit::singleline") && !src.contains("TextEdit::multiline"),
-            "{name} must use theme::text_input / theme::text_area for uniform input padding"
+            "{name} must use theme::text_input for uniform input padding"
         );
     }
 

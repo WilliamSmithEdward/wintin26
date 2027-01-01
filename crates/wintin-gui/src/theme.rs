@@ -167,10 +167,6 @@ impl ThemePalette {
         Self::rgb(self.warning)
     }
 
-    pub fn danger(&self) -> Color32 {
-        Self::rgb(self.danger)
-    }
-
     /// Resolve a `ColorState` to `(foreground, optional_background)` `Color32`s.
     pub fn resolve_style(&self, style: ColorState) -> (Color32, Option<Color32>) {
         let brighten = style.bold || style.light;
@@ -346,18 +342,6 @@ pub fn text_input<'a>(text: &'a mut String) -> egui::TextEdit<'a> {
     egui::TextEdit::singleline(text).margin(Margin::symmetric(10, 6))
 }
 
-/// Unified multi-line text area with comfortable symmetric text padding.
-pub fn text_area<'a>(text: &'a mut String) -> egui::TextEdit<'a> {
-    egui::TextEdit::multiline(text).margin(Margin::symmetric(10, 7))
-}
-
-pub fn surface_frame(palette: &ThemePalette, margin: Margin) -> egui::Frame {
-    egui::Frame::new()
-        .fill(palette.surface_bg())
-        .stroke(Stroke::new(1.0, palette.border()))
-        .inner_margin(margin)
-}
-
 pub fn panel_frame(palette: &ThemePalette, margin: Margin) -> egui::Frame {
     egui::Frame::new()
         .fill(palette.panel_bg())
@@ -443,17 +427,6 @@ pub fn sidebar_toggle_button(ui: &mut Ui, active: bool, palette: &ThemePalette) 
         );
     }
     resp
-}
-
-pub fn chip(ui: &mut Ui, text: &str, color: Color32, palette: &ThemePalette) {
-    egui::Frame::new()
-        .fill(palette.elevated_bg())
-        .stroke(Stroke::new(1.0, palette.border()))
-        .corner_radius(CornerRadius::same(4))
-        .inner_margin(Margin::symmetric(6, 2))
-        .show(ui, |ui| {
-            ui.label(RichText::new(text).small().color(color));
-        });
 }
 
 /// Subtle centered 3-dot resize grip indicator for sidebar and dock split dividers.
