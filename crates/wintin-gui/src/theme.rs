@@ -267,7 +267,7 @@ impl ThemePalette {
         v.widgets.hovered.bg_fill = hover_bg;
         v.widgets.hovered.weak_bg_fill = elevated;
         v.widgets.hovered.bg_stroke = Stroke::new(1.0, highlight);
-        v.widgets.hovered.fg_stroke = Stroke::new(1.0, highlight);
+        v.widgets.hovered.fg_stroke = Stroke::new(1.0, fg);
         v.widgets.hovered.corner_radius = CornerRadius::same(5);
         v.widgets.hovered.expansion = 0.0;
 

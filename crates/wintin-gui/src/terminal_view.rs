@@ -753,7 +753,10 @@ fn show_search_overlay(
                         }
 
                         if ui
-                            .selectable_label(state.search_case_sensitive, "Aa")
+                            .selectable_label(
+                                state.search_case_sensitive,
+                                RichText::new("Aa").color(palette.terminal_fg()),
+                            )
                             .on_hover_text("Match case")
                             .clicked()
                         {

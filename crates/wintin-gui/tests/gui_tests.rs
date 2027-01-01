@@ -317,9 +317,23 @@ fn gui_charcoal_visuals_are_consistent_and_buttons_never_expand() {
     }
     // Unified highlight border color shared across hover, active, dividers, and focus rings.
     assert_eq!(vis.widgets.hovered.bg_stroke.color, pal.highlight_border());
-    assert_eq!(vis.widgets.hovered.fg_stroke.color, pal.highlight_border());
     assert_eq!(vis.widgets.active.bg_stroke.color, pal.highlight_border());
     assert_eq!(vis.selection.stroke.color, pal.highlight_border());
+    // High-contrast foreground text on inactive, hovered, and active widgets (never dark-on-dark).
+    for (name, state) in [
+        ("inactive", &vis.widgets.inactive),
+        ("hovered", &vis.widgets.hovered),
+        ("active", &vis.widgets.active),
+    ] {
+        let fg = state.fg_stroke.color;
+        let bg = state.bg_fill;
+        let fg_lum = (fg.r() as i32 + fg.g() as i32 + fg.b() as i32) / 3;
+        let bg_lum = (bg.r() as i32 + bg.g() as i32 + bg.b() as i32) / 3;
+        assert!(
+            fg_lum - bg_lum >= 150,
+            "{name} text contrast too low: fg={fg:?} bg={bg:?}"
+        );
+    }
     // Unified hover/active fills from ThemePalette.
     assert_eq!(vis.widgets.hovered.bg_fill, pal.hover_bg());
     assert_eq!(vis.widgets.active.bg_fill, pal.active_bg());

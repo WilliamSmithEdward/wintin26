@@ -70,7 +70,7 @@ fn show_profiles_tree(
     id_salt: &str,
     settings: &mut AppSettings,
     state: &mut SidebarState,
-    _palette: &ThemePalette,
+    palette: &ThemePalette,
     show_launch_buttons: bool,
     open_modal_on_click: bool,
     actions: &mut Vec<SidebarAction>,
@@ -102,7 +102,12 @@ fn show_profiles_tree(
         .show(ui, |ui| {
             let global_sel = state.profile_sel == ProfileSelection::Global;
             if ui
-                .selectable_label(global_sel, RichText::new("Global (All MUDs)").strong())
+                .selectable_label(
+                    global_sel,
+                    RichText::new("Global (All MUDs)")
+                        .strong()
+                        .color(palette.terminal_fg()),
+                )
                 .clicked()
             {
                 state.profile_sel = ProfileSelection::Global;
@@ -118,7 +123,12 @@ fn show_profiles_tree(
                 let mud_sel = state.profile_sel == ProfileSelection::Mud(m_idx);
                 ui.horizontal(|ui| {
                     if ui
-                        .selectable_label(mud_sel, RichText::new(&mud.name).strong())
+                        .selectable_label(
+                            mud_sel,
+                            RichText::new(&mud.name)
+                                .strong()
+                                .color(palette.terminal_fg()),
+                        )
                         .clicked()
                     {
                         state.profile_sel = ProfileSelection::Mud(m_idx);
@@ -148,7 +158,13 @@ fn show_profiles_tree(
                     let ch_sel = state.profile_sel == ProfileSelection::Character(m_idx, c_idx);
                     ui.horizontal(|ui| {
                         ui.add_space(14.0);
-                        if ui.selectable_label(ch_sel, &ch.name).clicked() {
+                        if ui
+                            .selectable_label(
+                                ch_sel,
+                                RichText::new(&ch.name).color(palette.terminal_fg()),
+                            )
+                            .clicked()
+                        {
                             state.profile_sel = ProfileSelection::Character(m_idx, c_idx);
                             if open_modal_on_click {
                                 actions.push(SidebarAction::OpenProfilesModal(

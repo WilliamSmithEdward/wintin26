@@ -19,4 +19,4 @@ When developing or modifying any GUI feature in WinTin26, always keep Cubit's ab
 
 ## Build Workflow
 
-- **Rebuild on push / PR to GitHub**: Whenever pushing or opening/merging a PR to GitHub, force-kill any running `wintin26.exe` sessions (`Stop-Process -Name wintin26 -Force -ErrorAction SilentlyContinue`) and run `cargo build --release --offline` so `target/release/wintin26.exe` stays in sync with the pushed/merged code.
+- **Rebuild on push / PR to GitHub**: Whenever pushing or opening/merging a PR to GitHub, run `cargo build --release --offline` so `target/release/wintin26.exe` stays in sync with the pushed/merged code. Only force-kill running `wintin26.exe` sessions (`Stop-Process -Name wintin26 -Force -ErrorAction SilentlyContinue`) if a running instance locks the binary and blocks the build.
