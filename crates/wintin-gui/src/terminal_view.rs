@@ -797,38 +797,14 @@ fn paint_terminal_line(
     }
 
     let sig = (line.plain.len(), line.spans.len());
-    let galley = if cacheable {
-        if let Some((plen, slen, cached)) = galley_cache.get(&abs_line_id) {
-            if (*plen, *slen) == sig {
-                Arc::clone(cached)
-            } else {
-                let g = build_line_galley(
-                    ui,
-                    line,
-                    palette,
-                    mono_font,
-                    bold_font,
-                    raw_ansi_mode,
-                    trunc_cols,
-                );
-                galley_cache.insert(abs_line_id, (sig.0, sig.1, Arc::clone(&g)));
-                g
-            }
-        } else {
-            let g = build_line_galley(
-                ui,
-                line,
-                palette,
-                mono_font,
-                bold_font,
-                raw_ansi_mode,
-                trunc_cols,
-            );
-            galley_cache.insert(abs_line_id, (sig.0, sig.1, Arc::clone(&g)));
-            g
-        }
+    let galley = if cacheable
+        && galley_cache
+            .get(&abs_line_id)
+            .is_some_and(|(plen, slen, _)| (*plen, *slen) == sig)
+    {
+        Arc::clone(&galley_cache[&abs_line_id].2)
     } else {
-        build_line_galley(
+        let g = build_line_galley(
             ui,
             line,
             palette,
@@ -836,7 +812,11 @@ fn paint_terminal_line(
             bold_font,
             raw_ansi_mode,
             trunc_cols,
-        )
+        );
+        if cacheable {
+            galley_cache.insert(abs_line_id, (sig.0, sig.1, Arc::clone(&g)));
+        }
+        g
     };
     let y_offset = ((row_height - galley.size().y) * 0.5).max(0.0).round();
     painter.galley(
@@ -1045,10 +1025,12 @@ fn show_scroll_lock_pill(
     };
 
     egui::Area::new(Id::unique((id_salt, "scroll_lock_pill")))
-        .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-16.0, -10.0))
+        .fixed_pos(Pos2::new(outer_rect.max.x - 16.0, outer_rect.max.y - 10.0))
+        .pivot(Align2::RIGHT_BOTTOM)
         .constrain_to(outer_rect)
         .order(egui::Order::Foreground)
         .show(ui.ctx(), |ui| {
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
             if ui.add(compact_button(&label)).clicked() {
                 state.jump_to_bottom();
             }
@@ -1077,6 +1059,9 @@ fn word_bounds_at(line: &str, col: usize) -> (usize, usize) {
 }
 
 fn find_url_at_col(line: &str, col: usize) -> Option<&str> {
+    if !line.contains("http://") && !line.contains("https://") && !line.contains("www.") {
+        return None;
+    }
     let mut char_idx = 0usize;
     for token in line.split_inclusive(' ') {
         let trimmed = token

@@ -351,8 +351,9 @@ impl ScreenBuffer {
                     chunk_start = i;
                 }
                 _ => {
-                    let ch = text[i..].chars().next().unwrap();
-                    i += ch.len_utf8();
+                    // Safe for UTF-8: '\r', '\n', and 0x08 are ASCII (< 0x80) and never
+                    // appear inside multi-byte UTF-8 continuation bytes (0x80..=0xBF).
+                    i += 1;
                 }
             }
         }
