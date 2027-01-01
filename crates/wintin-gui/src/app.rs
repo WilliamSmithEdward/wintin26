@@ -27,14 +27,24 @@ use egui::{
     Stroke, Ui, Vec2, ViewportBuilder, ViewportId,
 };
 use std::collections::{BTreeSet, HashMap};
+use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
+use wintin_core::files::format_session_diff_file;
 use wintin_core::msp::{resolve_safe_sound_path, MspAction};
+use wintin_core::session::CommonLists;
 use wintin_core::telnet::{net_channel, NetMessage, TcpTransport};
 use wintin_core::{EngineEvent, ScreenBuffer, WinTinEngine, WIN_INPUT, WIN_MAIN};
 
 /// Maximum plain-text lines exposed via each session's UIA `Terminal output` node.
 const UIA_TRANSCRIPT_TAIL_LINES: usize = 80;
+
+#[derive(Debug, Clone)]
+struct SessionScriptBinding {
+    path: PathBuf,
+    inherited_baseline: CommonLists,
+    last_saved_diff: String,
+}
 
 #[derive(Debug, Clone, Default)]
 struct UiaSessionCache {
@@ -62,6 +72,7 @@ pub struct WinTinApp {
     pub session_terminal_states: HashMap<u64, TerminalViewState>,
     pub session_input_states: HashMap<u64, InputBarState>,
     pub session_titles: HashMap<u64, String>,
+    session_scripts: HashMap<u64, SessionScriptBinding>,
     session_uia_cache: HashMap<u64, UiaSessionCache>,
     pub detached_sessions: BTreeSet<u64>,
     pub detached_positions: HashMap<u64, Pos2>,
@@ -149,6 +160,7 @@ impl WinTinApp {
             session_terminal_states: HashMap::new(),
             session_input_states: HashMap::new(),
             session_titles: HashMap::new(),
+            session_scripts: HashMap::new(),
             session_uia_cache: HashMap::new(),
             detached_sessions: BTreeSet::new(),
             detached_positions: HashMap::new(),
@@ -436,17 +448,66 @@ impl WinTinApp {
                     .set_max_lines(self.settings.max_scrollback_lines);
                 self.process_engine_events();
 
-                for script in &spec.script_files {
+                // 1. Apply inherited Global -> MUD layers first.
+                for script in &spec.inherited_scripts {
                     self.engine.submit_input_for_session(
                         Some(&unique_name),
                         &format!("#read {{{script}}}"),
                     );
                     self.process_engine_events();
                 }
-                for cmd in &spec.inline_commands {
+                for cmd in &spec.inherited_commands {
                     self.engine
                         .submit_input_for_session(Some(&unique_name), cmd);
                     self.process_engine_events();
+                }
+
+                // 2. Snapshot inherited Global + MUD baseline before applying the Character layer.
+                let inherited_baseline = self
+                    .engine
+                    .find_session_by_id(ses_id)
+                    .map(|idx| self.engine.sessions[idx].snapshot_lists())
+                    .unwrap_or_default();
+
+                // 3. Apply Character script file and any legacy inline commands.
+                if let Some(ref char_script) = spec.character_script {
+                    if char_script.is_file() {
+                        let script_str = char_script.to_string_lossy();
+                        self.engine.submit_input_for_session(
+                            Some(&unique_name),
+                            &format!("#read {{{script_str}}}"),
+                        );
+                        self.process_engine_events();
+                    }
+                }
+                for cmd in &spec.character_commands {
+                    self.engine
+                        .submit_input_for_session(Some(&unique_name), cmd);
+                    self.process_engine_events();
+                }
+
+                // 4. Bind character script for automatic saving on prompt script edits.
+                if let Some(path) = spec.character_script {
+                    let last_saved_diff = self
+                        .engine
+                        .find_session_by_id(ses_id)
+                        .map(|idx| {
+                            let cur = self.engine.sessions[idx].snapshot_lists();
+                            format_session_diff_file(
+                                self.engine.config.tintin_char,
+                                &cur,
+                                &inherited_baseline,
+                            )
+                        })
+                        .unwrap_or_default();
+                    self.session_scripts.insert(
+                        ses_id,
+                        SessionScriptBinding {
+                            path,
+                            inherited_baseline,
+                            last_saved_diff,
+                        },
+                    );
                 }
 
                 if spec.detached_window {
@@ -1060,6 +1121,8 @@ impl WinTinApp {
     fn close_tab(&mut self, tab: &TabId) {
         match tab {
             TabId::Session(id) => {
+                self.auto_save_session_script(*id);
+                self.session_scripts.remove(id);
                 if let Some(idx) = self.engine.find_session_by_id(*id) {
                     let name = self.engine.sessions[idx].name.clone();
                     self.engine
@@ -1289,6 +1352,8 @@ impl WinTinApp {
             });
 
             if should_close {
+                self.auto_save_session_script(ses_id);
+                self.session_scripts.remove(&ses_id);
                 self.detached_sessions.remove(&ses_id);
                 self.detached_positions.remove(&ses_id);
                 self.detached_outer_rects.remove(&ses_id);
@@ -1312,6 +1377,35 @@ impl WinTinApp {
         }
     }
 
+    /// Persist any character-level script changes (added, overridden, or removed
+    /// aliases, actions, variables, highlights, substitutes, antisubstitutes, or
+    /// pathdirs) to the character's `.tin` script file when they differ from the
+    /// last saved snapshot.
+    pub fn auto_save_session_script(&mut self, ses_id: u64) {
+        let Some(ses_idx) = self.engine.find_session_by_id(ses_id) else {
+            return;
+        };
+        let Some(binding) = self.session_scripts.get_mut(&ses_id) else {
+            return;
+        };
+        let current = self.engine.sessions[ses_idx].snapshot_lists();
+        let new_diff = format_session_diff_file(
+            self.engine.config.tintin_char,
+            &current,
+            &binding.inherited_baseline,
+        );
+        if new_diff != binding.last_saved_diff {
+            if let Some(parent) = binding.path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+            }
+            if std::fs::write(&binding.path, &new_diff).is_ok() {
+                binding.last_saved_diff = new_diff;
+            }
+        }
+    }
+
     fn handle_input_actions(
         &mut self,
         target_session: Option<&str>,
@@ -1327,6 +1421,7 @@ impl WinTinApp {
                         self.process_engine_events();
                     }
                     if let Some(id) = target_ses_id {
+                        self.auto_save_session_script(id);
                         self.session_terminal_states
                             .entry(id)
                             .or_default()
@@ -1336,6 +1431,9 @@ impl WinTinApp {
                 InputBarAction::TriggerMacro(vk) => {
                     self.engine.trigger_key_macro_for_session(target_session, &vk);
                     self.process_engine_events();
+                    if let Some(id) = target_ses_id {
+                        self.auto_save_session_script(id);
+                    }
                 }
                 InputBarAction::PageScrollUp => {
                     if let Some(id) = target_ses_id {

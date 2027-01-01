@@ -85,6 +85,14 @@ pub struct LaunchSpec {
     pub script_files: Vec<String>,
     /// Ordered inline commands to execute (Global -> MUD -> Character).
     pub inline_commands: Vec<String>,
+    /// Inherited `Global -> MUD` script files executed before snapshotting the baseline.
+    pub inherited_scripts: Vec<String>,
+    /// Inherited `Global -> MUD` inline commands executed before snapshotting the baseline.
+    pub inherited_commands: Vec<String>,
+    /// Character's `.tin` script path (loaded after inherited layers and auto-saved on prompt edits).
+    pub character_script: Option<PathBuf>,
+    /// Legacy character inline commands executed after `character_script`.
+    pub character_commands: Vec<String>,
     /// Open directly in a detached OS window (ideal for isolated UIA automation).
     pub detached_window: bool,
 }
@@ -98,6 +106,16 @@ impl MudProfile {
         detached_window: bool,
     ) -> LaunchSpec {
         let ch_opt = char_idx.and_then(|i| self.characters.get(i));
+        let (inherited_scripts, inherited_commands) =
+            ScriptLayer::resolve_chain(&[global, &self.layer]);
+        let (character_script, character_commands) = match ch_opt {
+            Some(ch) => {
+                let (mut files, cmds) = ScriptLayer::resolve_chain(&[&ch.layer]);
+                (files.pop().map(PathBuf::from), cmds)
+            }
+            None => (None, Vec::new()),
+        };
+
         let mut layers: Vec<&ScriptLayer> = vec![global, &self.layer];
         if let Some(ch) = ch_opt {
             layers.push(&ch.layer);
@@ -119,6 +137,10 @@ impl MudProfile {
             port: self.port,
             script_files,
             inline_commands,
+            inherited_scripts,
+            inherited_commands,
+            character_script,
+            character_commands,
             detached_window,
         }
     }
@@ -221,6 +243,10 @@ impl AppSettings {
             session_name: name,
             host,
             port,
+            inherited_scripts: script_files.clone(),
+            inherited_commands: inline_commands.clone(),
+            character_script: None,
+            character_commands: Vec::new(),
             script_files,
             inline_commands,
             detached_window,

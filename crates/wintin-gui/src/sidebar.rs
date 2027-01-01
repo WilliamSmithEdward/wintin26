@@ -113,6 +113,7 @@ fn show_profiles_tree(
             ui.separator();
 
             let mut add_char_for_mud: Option<usize> = None;
+            let mut pending_launch: Option<(usize, usize, bool)> = None;
             for (m_idx, mud) in settings.profiles.iter().enumerate() {
                 let mud_sel = state.profile_sel == ProfileSelection::Mud(m_idx);
                 ui.horizontal(|ui| {
@@ -156,13 +157,27 @@ fn show_profiles_tree(
                             }
                         }
                         if show_launch_buttons {
-                            show_launch_pair_small(ui, mud, &settings.global, c_idx, actions);
+                            if let Some(detached) = show_launch_pair_small(ui, mud) {
+                                pending_launch = Some((m_idx, c_idx, detached));
+                            }
                         }
                     });
                 }
                 ui.add_space(4.0);
             }
 
+            if let Some((m_idx, c_idx, detached)) = pending_launch {
+                if ensure_character_has_script(settings, m_idx, c_idx) {
+                    changed = true;
+                }
+                if let Some(mud) = settings.profiles.get(m_idx) {
+                    actions.push(SidebarAction::Launch(mud.resolve_launch(
+                        &settings.global,
+                        Some(c_idx),
+                        detached,
+                    )));
+                }
+            }
             if let Some(m_idx) = add_char_for_mud {
                 let sel = add_character_with_default_script(settings, state, m_idx);
                 if open_modal_on_click {
@@ -581,9 +596,23 @@ fn show_profile_editor_body(
             }
 
             ui.add_space(10.0);
-            let mud = &settings.profiles[m_idx];
-            let delete_char =
-                show_profile_action_row(ui, mud, &settings.global, c_idx, palette, actions);
+            let (launch_mode, delete_char) = show_profile_action_row(
+                ui,
+                &settings.profiles[m_idx],
+                palette,
+            );
+            if let Some(detached) = launch_mode {
+                if ensure_character_has_script(settings, m_idx, c_idx) {
+                    *changed = true;
+                }
+                if let Some(mud) = settings.profiles.get(m_idx) {
+                    actions.push(SidebarAction::Launch(mud.resolve_launch(
+                        &settings.global,
+                        Some(c_idx),
+                        detached,
+                    )));
+                }
+            }
 
             if delete_char {
                 settings.profiles[m_idx].characters.remove(c_idx);
@@ -664,14 +693,42 @@ fn show_script_layer_editor(
     changed
 }
 
+/// Ensure a character has a `.tin` script path assigned before launching so
+/// prompt-created aliases/actions/variables auto-save cleanly even for older profiles.
+fn ensure_character_has_script(settings: &mut AppSettings, m_idx: usize, c_idx: usize) -> bool {
+    let Some(mud) = settings.profiles.get(m_idx) else {
+        return false;
+    };
+    let Some(ch) = mud.characters.get(c_idx) else {
+        return false;
+    };
+    if !ch.layer.script_file.trim().is_empty() {
+        return false;
+    }
+    let mud_name = mud.name.clone();
+    let char_name = ch.name.clone();
+    let desired = default_character_script_path(&mud_name, &char_name);
+    let existing = settings.collect_script_paths(Some((m_idx, Some(c_idx))));
+    let final_path = match detect_script_conflict(&desired, &existing) {
+        Some(suggested) => suggested,
+        None => desired,
+    };
+    ensure_starter_script_file(&final_path, &mud_name, &char_name);
+    if let Some(ch_mut) = settings
+        .profiles
+        .get_mut(m_idx)
+        .and_then(|m| m.characters.get_mut(c_idx))
+    {
+        ch_mut.layer.script_file = final_path.to_string_lossy().to_string();
+        return true;
+    }
+    false
+}
+
 /// Compact `Go` / `Win` launch buttons for Character rows in the sidebar.
-fn show_launch_pair_small(
-    ui: &mut Ui,
-    mud: &MudProfile,
-    global: &ScriptLayer,
-    char_idx: usize,
-    actions: &mut Vec<SidebarAction>,
-) {
+/// Returns `Some(detached_window)` when clicked.
+fn show_launch_pair_small(ui: &mut Ui, mud: &MudProfile) -> Option<bool> {
+    let mut launch = None;
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
         let can_launch = !mud.host.trim().is_empty();
         if ui
@@ -679,47 +736,39 @@ fn show_launch_pair_small(
             .on_hover_text("Open in new window")
             .clicked()
         {
-            actions.push(SidebarAction::Launch(
-                mud.resolve_launch(global, Some(char_idx), true),
-            ));
+            launch = Some(true);
         }
         if ui
             .add_enabled(can_launch, compact_button("Go"))
             .on_hover_text("Connect in tab")
             .clicked()
         {
-            actions.push(SidebarAction::Launch(
-                mud.resolve_launch(global, Some(char_idx), false),
-            ));
+            launch = Some(false);
         }
     });
+    launch
 }
 
 /// `Connect` / `New Window` / `Delete` action row for Character editors.
+/// Returns `(Option<detached_window>, delete_clicked)`.
 fn show_profile_action_row(
     ui: &mut Ui,
     mud: &MudProfile,
-    global: &ScriptLayer,
-    char_idx: usize,
     _palette: &ThemePalette,
-    actions: &mut Vec<SidebarAction>,
-) -> bool {
+) -> (Option<bool>, bool) {
+    let mut launch = None;
     let mut delete_clicked = false;
     ui.horizontal(|ui| {
         let can_launch = !mud.host.trim().is_empty();
         if ui.add_enabled(can_launch, button("Connect")).clicked() {
-            actions.push(SidebarAction::Launch(
-                mud.resolve_launch(global, Some(char_idx), false),
-            ));
+            launch = Some(false);
         }
         if ui.add_enabled(can_launch, button("New Window")).clicked() {
-            actions.push(SidebarAction::Launch(
-                mud.resolve_launch(global, Some(char_idx), true),
-            ));
+            launch = Some(true);
         }
         if ui.add(button("Delete")).clicked() {
             delete_clicked = true;
         }
     });
-    delete_clicked
+    (launch, delete_clicked)
 }
