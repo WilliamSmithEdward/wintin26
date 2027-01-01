@@ -1482,14 +1482,11 @@ impl WinTinApp {
                 continue;
             };
             let ses_name = self.engine.sessions[ses_idx].name.clone();
-            let ses_host = self.engine.sessions[ses_idx].host.clone();
-            let ses_port = self.engine.sessions[ses_idx].port;
-            let disp_title = self
+            let title = self
                 .session_titles
                 .get(&ses_id)
                 .cloned()
                 .unwrap_or_else(|| ses_name.clone());
-            let title = format!("WinTin26 - {disp_title} ({ses_host}:{ses_port})");
             let vp_id = detached_viewport_id(ses_id);
 
             let inner_size = self

@@ -6,7 +6,7 @@ When developing or modifying any GUI feature in WinTin26, always keep Cubit's ab
 
 - Preserve deterministic, session-scoped AccessKit labels on every interactive and telemetry control (`Command input (<name>)`, `Send`, `Session status (<name>)`, `Terminal output (<name>)`, `Output tail lines (<name>)`, `Panel output (<name>)`).
 - Keep all three UIA command submission paths working without requiring window focus: `ValuePattern.SetValue` with trailing `\n`/`\r\n`, `SetValue` + `Invoke` on `Send`, and `SetValue` + `Enter`.
-- Keep detached per-session OS windows (`WinTin26 - <name> (<host>:<port>)`) strictly isolated: input and output for a detached session must never steal focus from or mutate `active_session` in another window.
+- Keep detached per-session OS windows (`<Mud Name > Character Name>` / `<name>`) strictly isolated: input and output for a detached session must never steal focus from or mutate `active_session` in another window.
 - Expose structured plain-text state and recent output via read-only AccessKit values whenever adding new stateful UI features (avoid forcing agents to OCR screenshots).
 - Update `AgentUse.md` whenever UIA node names, status fields, or window conventions change, and cover UIA paths with `egui_kittest` tests in `crates/wintin-gui/tests/gui_tests.rs`.
 

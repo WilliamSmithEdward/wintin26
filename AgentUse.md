@@ -7,8 +7,8 @@ WinTin26 exposes a structured Windows UI Automation (AccessKit) surface so an AI
 When playing one character manually while an agent automates another:
 
 1. In the **Profiles** sidebar (`Ctrl+B`) or **Profiles** modal (`Ctrl+K`), click **Win** / **New Window** on a character, drag any session tab outside the main window to tear it off, or right-click a session tab and select **Pop Out to Window**.
-2. Each popped-out session runs in its own native Windows OS window titled:
-   - `WinTin26 - <Mud Name > Character Name> (<host>:<port>)` (or `WinTin26 - <session_name> (<host>:<port>)` for sessions opened via `#ses`)
+2. Each popped-out session runs in its own native Windows OS window titled identically to its main-window tab:
+   - `<Mud Name > Character Name>` (or `<session_name>` for sessions opened via `#ses`)
 3. Lock Cubit to that specific window title / HWND.
 4. Commands sent to that detached window call `submit_input_for_session(Some(session_name), line)` directly:
    - Does **not** switch `active_session` in the main window.
