@@ -857,12 +857,19 @@ impl WinTinEngine {
             ses_idx = self.find_session_by_id(ses_id)?;
         }
 
-        // Substitutes & Gags (when `!togglesubs`).
-        if !self.config.togglesubs && !self.check_antisub(&plain, ses_idx) {
-            if !self.apply_subs(&mut line, ses_idx) && line.as_bytes().contains(&0x1b) {
+        // Substitutes & Gags (when `!togglesubs` and session has substitutes).
+        let mut sub_changed = false;
+        if !self.config.togglesubs
+            && !self.sessions[ses_idx].subs.is_empty()
+            && !self.check_antisub(&plain, ses_idx)
+        {
+            if self.apply_subs(&mut line, ses_idx) {
+                sub_changed = true;
+            } else if line.as_bytes().contains(&0x1b) {
                 let mut plain_copy = plain.clone();
                 if self.apply_subs(&mut plain_copy, ses_idx) {
                     line = plain_copy;
+                    sub_changed = true;
                 }
             }
         }
@@ -872,7 +879,9 @@ impl WinTinEngine {
             return None;
         }
 
-        plain = strip_ansi_cow(&line).into_owned();
+        if sub_changed {
+            plain = strip_ansi_cow(&line).into_owned();
+        }
 
         // `#winmap` room capture.
         if self.mapper.active {
