@@ -442,13 +442,33 @@ pub fn show_input_bar(
             state.reset_tab_cycle();
         }
     } else if !modal_open && !ui.ctx().egui_wants_keyboard_input() {
+        let mut pasted_text: Option<String> = None;
         let (enter, up, down) = ui.input_mut(|i| {
+            let mut idx_to_remove = None;
+            for (idx, ev) in i.events.iter().enumerate() {
+                if let egui::Event::Paste(txt) = ev {
+                    pasted_text = Some(txt.clone());
+                    idx_to_remove = Some(idx);
+                    break;
+                }
+            }
+            if let Some(idx) = idx_to_remove {
+                i.events.remove(idx);
+            }
             let enter = !state.text.is_empty() && i.consume_key(Modifiers::NONE, Key::Enter);
             let up = !password_mode && i.consume_key(Modifiers::NONE, Key::ArrowUp);
             let down = !password_mode && i.consume_key(Modifiers::NONE, Key::ArrowDown);
             (enter, up, down)
         });
-        if enter {
+        if let Some(txt) = pasted_text {
+            let cleaned = txt.replace("\r\n", "\n").replace('\r', "\n");
+            let trimmed = cleaned.trim_end_matches('\n');
+            if !trimmed.is_empty() {
+                state.text.push_str(trimmed);
+                move_cursor_end = true;
+                state.request_focus = true;
+            }
+        } else if enter {
             // UIA automation path: `ValuePattern.SetValue("cmd")` without focusing, followed by Enter.
             submit_now = true;
         } else if up {

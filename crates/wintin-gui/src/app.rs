@@ -1502,6 +1502,17 @@ impl WinTinApp {
                         .or_default()
                         .open_search();
                 }
+                if !vp_ctx.egui_wants_keyboard_input()
+                    && vp_ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::A))
+                {
+                    if let Some(idx) = self.engine.find_session_by_id(ses_id) {
+                        let buf = &self.engine.sessions[idx].buffer;
+                        self.session_terminal_states
+                            .entry(ses_id)
+                            .or_default()
+                            .select_all(buf);
+                    }
+                }
 
                 // Track dragging this popped-out OS window by its native titlebar back over
                 // the main window using the live OS cursor position for effortless edge/center docking.

@@ -474,6 +474,28 @@ pub fn show_terminal_viewport(
         state.follow_tail = false;
     }
 
+    // Copy active terminal selection on Ctrl+C / Event::Copy in both main tabs
+    // and detached OS windows (works without relying on root-window shortcuts).
+    if state.has_selection() && !state.search_open {
+        let copy_pressed = ui.input_mut(|i| {
+            let mut had_copy = false;
+            i.events.retain(|ev| {
+                if matches!(ev, egui::Event::Copy) {
+                    had_copy = true;
+                    false
+                } else {
+                    true
+                }
+            });
+            had_copy || i.consume_key(Modifiers::COMMAND, Key::C)
+        });
+        if copy_pressed {
+            if let Some(txt) = state.selected_text(buffer) {
+                actions.push(TerminalAction::CopyText(txt));
+            }
+        }
+    }
+
     if hovered_url.is_some() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
@@ -523,6 +545,9 @@ fn handle_row_pointer(
     }
 
     if response.triple_clicked() {
+        if let Some(fid) = ui.memory(|m| m.focused()) {
+            ui.memory_mut(|m| m.surrender_focus(fid));
+        }
         state.selection_anchor = Some(CellPos {
             line: row_idx,
             col: 0,
@@ -536,6 +561,9 @@ fn handle_row_pointer(
     }
 
     if response.double_clicked() {
+        if let Some(fid) = ui.memory(|m| m.focused()) {
+            ui.memory_mut(|m| m.surrender_focus(fid));
+        }
         if let Some(pos) = response.interact_pointer_pos() {
             let col = col_from_x(pos.x);
             let (ws, we) = word_bounds_at(&line.plain, col);
@@ -572,6 +600,9 @@ fn handle_row_pointer(
     }
 
     if response.drag_started() {
+        if let Some(fid) = ui.memory(|m| m.focused()) {
+            ui.memory_mut(|m| m.surrender_focus(fid));
+        }
         if let Some(pos) = response.interact_pointer_pos() {
             let col = col_from_x(pos.x);
             state.selection_anchor = Some(CellPos { line: row_idx, col });
