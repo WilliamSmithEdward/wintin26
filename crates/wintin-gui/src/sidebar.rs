@@ -2,12 +2,14 @@
 //! Pure `Global -> MUD -> Character` profile management and quick-launch.
 
 use crate::storage::{
+    default_character_script_path, detect_script_conflict, ensure_starter_script_file,
     pick_script_file, AppSettings, CharacterProfile, LaunchSpec, MudProfile, ScriptLayer,
 };
 use crate::theme::{
-    button, compact_button, modal_frame, text_area, text_input, ThemePalette,
+    button, card_frame, compact_button, modal_frame, text_input, ThemePalette,
 };
 use egui::{RichText, ScrollArea, Ui};
+use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ProfileSelection {
@@ -17,10 +19,18 @@ pub enum ProfileSelection {
     Character(usize, usize),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScriptConflict {
+    pub target: ProfileSelection,
+    pub existing: PathBuf,
+    pub suggested: PathBuf,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SidebarState {
     pub profile_sel: ProfileSelection,
     pub show_profiles_modal: bool,
+    pub script_conflict: Option<ScriptConflict>,
 }
 
 /// Actions emitted from the Profiles sidebar or modal back to `WinTinApp`.
@@ -154,13 +164,7 @@ fn show_profiles_tree(
             }
 
             if let Some(m_idx) = add_char_for_mud {
-                let chars = &mut settings.profiles[m_idx].characters;
-                chars.push(CharacterProfile {
-                    name: format!("Char{}", chars.len() + 1),
-                    layer: ScriptLayer::default(),
-                });
-                let sel = ProfileSelection::Character(m_idx, chars.len() - 1);
-                state.profile_sel = sel;
+                let sel = add_character_with_default_script(settings, state, m_idx);
                 if open_modal_on_click {
                     actions.push(SidebarAction::OpenProfilesModal(sel));
                 }
@@ -350,15 +354,8 @@ fn show_profile_editor_body(
                     .color(palette.muted_fg()),
             );
             ui.add_space(10.0);
-            if show_script_layer_editor(
-                ui,
-                "global_layer",
-                "Script",
-                "Commands",
-                &mut settings.global,
-                8,
-                palette,
-            ) {
+            if show_script_layer_editor(ui, "global_layer", "Script", &mut settings.global, palette)
+            {
                 *changed = true;
             }
         }
@@ -419,9 +416,7 @@ fn show_profile_editor_body(
                 ui,
                 &format!("mud_layer_{m_idx}"),
                 "Script",
-                "Commands",
                 &mut mud.layer,
-                5,
                 palette,
             ) {
                 *changed = true;
@@ -440,12 +435,7 @@ fn show_profile_editor_body(
             });
 
             if add_char {
-                let chars = &mut settings.profiles[m_idx].characters;
-                chars.push(CharacterProfile {
-                    name: format!("Char{}", chars.len() + 1),
-                    layer: ScriptLayer::default(),
-                });
-                state.profile_sel = ProfileSelection::Character(m_idx, chars.len() - 1);
+                add_character_with_default_script(settings, state, m_idx);
                 *changed = true;
             } else if delete_mud {
                 settings.profiles.remove(m_idx);
@@ -472,6 +462,14 @@ fn show_profile_editor_body(
             ui.label(RichText::new(parent_label).color(palette.muted_fg()));
             ui.add_space(10.0);
 
+            let mud_name = settings.profiles[m_idx].name.clone();
+            let old_char_name = settings.profiles[m_idx].characters[c_idx].name.clone();
+            let old_default = default_character_script_path(&mud_name, &old_char_name)
+                .to_string_lossy()
+                .to_string();
+            let existing_others = settings.collect_script_paths(Some((m_idx, Some(c_idx))));
+
+            let mut name_changed = false;
             let ch = &mut settings.profiles[m_idx].characters[c_idx];
             egui::Grid::new("char_tab_editor_grid")
                 .num_columns(2)
@@ -487,22 +485,99 @@ fn show_profile_editor_body(
                         .labelled_by(lbl_cn.id)
                         .changed()
                     {
+                        name_changed = true;
                         *changed = true;
                     }
                     ui.end_row();
                 });
 
+            if name_changed {
+                let cur = ch.layer.script_file.trim().to_string();
+                if cur.is_empty() || cur.eq_ignore_ascii_case(&old_default) {
+                    let desired = default_character_script_path(&mud_name, &ch.name);
+                    ch.layer.script_file = desired.to_string_lossy().to_string();
+                    if let Some(suggested) = detect_script_conflict(&desired, &existing_others) {
+                        state.script_conflict = Some(ScriptConflict {
+                            target: ProfileSelection::Character(m_idx, c_idx),
+                            existing: desired,
+                            suggested,
+                        });
+                    } else {
+                        state.script_conflict = None;
+                    }
+                }
+            }
+
             ui.add_space(8.0);
+            let prev_script = ch.layer.script_file.clone();
             if show_script_layer_editor(
                 ui,
                 &format!("char_layer_{m_idx}_{c_idx}"),
                 "Script",
-                "Commands",
                 &mut ch.layer,
-                6,
                 palette,
             ) {
                 *changed = true;
+                if ch.layer.script_file != prev_script {
+                    let desired = PathBuf::from(ch.layer.script_file.trim());
+                    if !desired.as_os_str().is_empty() {
+                        if let Some(suggested) = detect_script_conflict(&desired, &existing_others)
+                        {
+                            state.script_conflict = Some(ScriptConflict {
+                                target: ProfileSelection::Character(m_idx, c_idx),
+                                existing: desired,
+                                suggested,
+                            });
+                        } else {
+                            state.script_conflict = None;
+                        }
+                    } else {
+                        state.script_conflict = None;
+                    }
+                }
+            }
+
+            // Inline deconfliction prompt if the script already exists or belongs to another profile.
+            if let Some(conflict) = state.script_conflict.clone() {
+                if conflict.target == ProfileSelection::Character(m_idx, c_idx) {
+                    let existing_name = conflict
+                        .existing
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("script.tin");
+                    let suggested_name = conflict
+                        .suggested
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("script_2.tin");
+                    ui.add_space(6.0);
+                    card_frame(palette).show(ui, |ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "'{existing_name}' already exists. Rename to '{suggested_name}'?"
+                            ))
+                            .small()
+                            .color(palette.warning()),
+                        );
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            if ui.add(compact_button("Rename")).clicked() {
+                                ensure_starter_script_file(
+                                    &conflict.suggested,
+                                    &mud_name,
+                                    &ch.name,
+                                );
+                                ch.layer.script_file =
+                                    conflict.suggested.to_string_lossy().to_string();
+                                state.script_conflict = None;
+                                *changed = true;
+                            }
+                            if ui.add(compact_button("Use Existing")).clicked() {
+                                state.script_conflict = None;
+                            }
+                        });
+                    });
+                }
             }
 
             ui.add_space(10.0);
@@ -522,14 +597,46 @@ fn show_profile_editor_body(
     }
 }
 
-/// Shared DRY editor for any `ScriptLayer` (Global, MUD, or Character).
+/// Create a new character under `m_idx` with a default Windows-safe `<mud>_<char>.tin`
+/// script path and trigger an inline deconfliction prompt if it already exists.
+fn add_character_with_default_script(
+    settings: &mut AppSettings,
+    state: &mut SidebarState,
+    m_idx: usize,
+) -> ProfileSelection {
+    let mud_name = settings.profiles[m_idx].name.clone();
+    let char_name = format!("Char{}", settings.profiles[m_idx].characters.len() + 1);
+    let desired = default_character_script_path(&mud_name, &char_name);
+    let existing_scripts = settings.collect_script_paths(None);
+    let conflict = detect_script_conflict(&desired, &existing_scripts);
+
+    if conflict.is_none() {
+        ensure_starter_script_file(&desired, &mud_name, &char_name);
+    }
+
+    settings.profiles[m_idx].characters.push(CharacterProfile {
+        name: char_name,
+        layer: ScriptLayer {
+            script_file: desired.to_string_lossy().to_string(),
+            commands: String::new(),
+        },
+    });
+    let sel = ProfileSelection::Character(m_idx, settings.profiles[m_idx].characters.len() - 1);
+    state.profile_sel = sel;
+    state.script_conflict = conflict.map(|suggested| ScriptConflict {
+        target: sel,
+        existing: desired,
+        suggested,
+    });
+    sel
+}
+
+/// Shared DRY script-file picker for any `ScriptLayer` (Global, MUD, or Character).
 fn show_script_layer_editor(
     ui: &mut Ui,
     id_salt: &str,
     script_label: &str,
-    commands_label: &str,
     layer: &mut ScriptLayer,
-    rows: usize,
     palette: &ThemePalette,
 ) -> bool {
     let mut changed = false;
@@ -554,21 +661,6 @@ fn show_script_layer_editor(
             }
         }
     });
-    ui.add_space(6.0);
-    let lbl_c = ui.label(RichText::new(commands_label).color(palette.muted_fg()));
-    if ui
-        .add(
-            text_area(&mut layer.commands)
-                .id(egui::Id::unique((id_salt, "cmds")))
-                .desired_width(f32::INFINITY)
-                .desired_rows(rows)
-                .font(egui::FontId::monospace(13.5)),
-        )
-        .labelled_by(lbl_c.id)
-        .changed()
-    {
-        changed = true;
-    }
     changed
 }
 

@@ -367,13 +367,14 @@ fn apply_drop(
     }
 }
 
-/// Paint the 5-way drag compass centered inside `pane_rect` and return whichever zone
-/// the pointer is currently hovering over.
+/// Paint drop-zone preview (and optional 5-way drag compass) over `pane_rect` and
+/// return the active `DropZone` under `pointer`.
 pub fn paint_five_way_compass(
     ui: &Ui,
     pane_rect: Rect,
     pointer: Pos2,
     palette: &ThemePalette,
+    show_compass: bool,
 ) -> Option<DropZone> {
     let painter = ui.painter();
     let center = pane_rect.center();
@@ -403,10 +404,36 @@ pub fn paint_five_way_compass(
         ),
     ];
 
-    let hovered = zones
-        .iter()
-        .find(|(_, r)| r.contains(pointer))
-        .map(|(z, _)| *z);
+    let compass_hit = if show_compass {
+        zones
+            .iter()
+            .find(|(_, r)| r.contains(pointer))
+            .map(|(z, _)| *z)
+    } else {
+        None
+    };
+
+    // Fallback to intuitive pane-edge zones (Left/Right/Top/Bottom 25%, Center 50%)
+    // so dragging either a tab or a floating OS window snaps effortlessly without
+    // having to aim at a small button hidden behind the dragged window.
+    let hovered = compass_hit.or_else(|| {
+        if !pane_rect.contains(pointer) {
+            return None;
+        }
+        let rel_x = (pointer.x - pane_rect.min.x) / pane_rect.width().max(1.0);
+        let rel_y = (pointer.y - pane_rect.min.y) / pane_rect.height().max(1.0);
+        if rel_x < 0.25 {
+            Some(DropZone::Left)
+        } else if rel_x > 0.75 {
+            Some(DropZone::Right)
+        } else if rel_y < 0.25 {
+            Some(DropZone::Top)
+        } else if rel_y > 0.75 {
+            Some(DropZone::Bottom)
+        } else {
+            Some(DropZone::Center)
+        }
+    });
 
     // Draw subtle translucent preview rectangle for the active drop target.
     if let Some(zone) = hovered {
@@ -440,6 +467,10 @@ pub fn paint_five_way_compass(
             Stroke::new(1.5, palette.highlight_border()),
             egui::StrokeKind::Inside,
         );
+    }
+
+    if !show_compass {
+        return hovered;
     }
 
     // Draw the 5-way compass buttons.
@@ -521,12 +552,20 @@ pub fn handle_splitter(
         };
         *ratio = (*ratio + delta / total_extent).clamp(0.15, 0.85);
     }
-    let col = if resp.hovered() || resp.dragged() {
+    let active = resp.hovered() || resp.dragged();
+    let col = if active {
         palette.highlight_border()
     } else {
         palette.border()
     };
     ui.painter().rect_filled(rect, 0.0, col);
+    crate::theme::paint_resize_grip(
+        ui.painter(),
+        rect.center(),
+        dir == SplitDir::Horizontal,
+        active,
+        palette,
+    );
 }
 
 /// Interaction results from a single custom-painted dock tab pill.
@@ -794,7 +833,7 @@ pub fn draw_tab_pill(
         clicked: body_resp.clicked(),
         drag_started: body_resp.drag_started(),
         dragging: body_resp.dragged(),
-        close_clicked: close_resp.clicked(),
+        close_clicked: close_resp.clicked() || body_resp.middle_clicked(),
         response: body_resp,
     }
 }

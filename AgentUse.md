@@ -15,7 +15,7 @@ When playing one character manually while an agent automates another:
    - Does **not** steal keyboard focus from the main window or other detached windows.
    - Output is isolated to each session's dedicated scrollback buffer.
 
-Closing a detached OS window (or dragging its title bar back over the main window onto the 5-way drag compass) returns the session to the main window without disconnecting from the MUD.
+Dragging a detached OS window back over the main window darkens the dragged window and highlights the drop zone (Left, Right, Top, Bottom, or Center) to re-dock it on release. Closing a detached OS window closes and disconnects that session.
 
 ## Accessible UIA Nodes (Per Session Window)
 

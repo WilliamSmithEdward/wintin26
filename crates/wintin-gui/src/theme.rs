@@ -124,7 +124,7 @@ impl ThemePalette {
 
     /// Unified highlight border color for hover, active tabs, focused inputs, and dividers.
     pub fn highlight_border(&self) -> Color32 {
-        Color32::from_rgb(92, 96, 108)
+        Color32::from_rgb(74, 77, 86)
     }
 
     /// Dimmed modal backdrop color.
@@ -449,4 +449,50 @@ pub fn chip(ui: &mut Ui, text: &str, color: Color32, palette: &ThemePalette) {
         .show(ui, |ui| {
             ui.label(RichText::new(text).small().color(color));
         });
+}
+
+/// Subtle centered 3-dot resize grip indicator for sidebar and dock split dividers.
+pub fn paint_resize_grip(
+    painter: &egui::Painter,
+    center: Pos2,
+    vertical_divider: bool,
+    active: bool,
+    palette: &ThemePalette,
+) {
+    let pill_size = if vertical_divider {
+        Vec2::new(6.0, 28.0)
+    } else {
+        Vec2::new(28.0, 6.0)
+    };
+    let pill_rect = Rect::from_center_size(center, pill_size);
+    let bg = if active {
+        palette.hover_bg()
+    } else {
+        palette.surface_bg()
+    };
+    let stroke_col = if active {
+        palette.highlight_border()
+    } else {
+        palette.border()
+    };
+    let dot_col = if active {
+        palette.terminal_fg()
+    } else {
+        palette.muted_fg()
+    };
+    painter.rect_filled(pill_rect, CornerRadius::same(3), bg);
+    painter.rect_stroke(
+        pill_rect,
+        CornerRadius::same(3),
+        Stroke::new(1.0, stroke_col),
+        egui::StrokeKind::Inside,
+    );
+    for offset in [-5.0f32, 0.0, 5.0] {
+        let p = if vertical_divider {
+            Pos2::new(center.x, center.y + offset)
+        } else {
+            Pos2::new(center.x + offset, center.y)
+        };
+        painter.circle_filled(p, 1.15, dot_col);
+    }
 }

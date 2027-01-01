@@ -103,7 +103,7 @@ fn gui_renders_single_top_row_sidebar_tabs_and_uia_nodes() {
 }
 
 #[test]
-fn gui_password_masking_hides_input_and_shows_badge() {
+fn gui_password_masking_hides_input_and_reports_uia_state() {
     let mut app = WinTinApp::new_headless();
     app.engine
         .create_local_session("demo", "127.0.0.1", 4000)
@@ -122,7 +122,16 @@ fn gui_password_masking_hides_input_and_shows_badge() {
             app,
         );
     harness.run_steps(3);
-    assert!(harness.query_by_label("Password").is_some());
+    assert!(harness.query_by_label("Password").is_none());
+    let status = harness
+        .query_by_label("Session status (demo)")
+        .expect("Session status node must exist");
+    assert!(
+        status
+            .value()
+            .is_some_and(|v| v.contains("password_mode=true")),
+        "UIA status should report password_mode=true"
+    );
 }
 
 #[test]
@@ -515,6 +524,30 @@ fn dry_and_uia_architecture_invariants() {
     dock.remove_tab(&TabId::Session(2));
     assert!(matches!(dock.root, DockNode::Leaf { .. }));
     assert_eq!(dock.all_tabs(), vec![TabId::Session(1)]);
+
+    // 4. Default per-character Windows-safe script naming & deconfliction:
+    use wintin_gui::storage::{
+        default_character_script_path_in, detect_script_conflict, sanitize_windows_filename_part,
+    };
+    assert_eq!(
+        sanitize_windows_filename_part("Arctic: MUD/2026*"),
+        "arctic_mud_2026"
+    );
+    assert_eq!(sanitize_windows_filename_part("CON"), "_con");
+    let tmp = std::env::temp_dir().join("wintin26_script_conflict_test");
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let p1 = default_character_script_path_in(&tmp, "Arctic MUD", "Payne");
+    assert_eq!(p1.file_name().unwrap(), "arctic_mud_payne.tin");
+    assert_eq!(detect_script_conflict(&p1, &[]), None);
+    // Conflict against another profile's assigned script:
+    let suggested = detect_script_conflict(&p1, &[p1.to_string_lossy().to_string()]).unwrap();
+    assert_eq!(suggested.file_name().unwrap(), "arctic_mud_payne_2.tin");
+    // Conflict against an existing file on disk:
+    std::fs::write(&p1, "#nop existing\n").unwrap();
+    let suggested_disk = detect_script_conflict(&p1, &[]).unwrap();
+    assert_eq!(suggested_disk.file_name().unwrap(), "arctic_mud_payne_2.tin");
+    let _ = std::fs::remove_dir_all(&tmp);
 }
 
 /// Optional visual inspection render test into `WINTIN_RENDER_DIR`.

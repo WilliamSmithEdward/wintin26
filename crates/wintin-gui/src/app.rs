@@ -19,8 +19,8 @@ use crate::sound::SoundPlayer;
 use crate::storage::{AppSettings, LaunchSpec};
 use crate::terminal_view::{show_terminal_viewport, TerminalAction, TerminalViewState};
 use crate::theme::{
-    apply_style, button, compact_button, panel_frame, sidebar_toggle_button, terminal_frame,
-    ThemePalette,
+    apply_style, button, compact_button, paint_resize_grip, panel_frame, sidebar_toggle_button,
+    terminal_frame, ThemePalette,
 };
 use egui::{
     Color32, Context, CornerRadius, Id, Key, Margin, Modifiers, Pos2, Rect, RichText, Sense,
@@ -556,8 +556,9 @@ impl WinTinApp {
         }
 
         // 2. Collapsible Left Profiles Sidebar (`Ctrl+B`): fixed user-controlled width
+        let mut sidebar_divider_center: Option<Pos2> = None;
         if self.settings.show_sidebar {
-            egui::Panel::left("wintin_sidebar")
+            let panel_resp = egui::Panel::left("wintin_sidebar")
                 .resizable(true)
                 .default_size(240.0)
                 .min_size(210.0)
@@ -572,6 +573,8 @@ impl WinTinApp {
                     );
                     self.handle_sidebar_actions(actions);
                 });
+            let r = panel_resp.response.rect;
+            sidebar_divider_center = Some(Pos2::new(r.max.x, r.center().y));
         }
 
         // 4. Central Panel: Recursive Split-Pane Dock Workspace OR Welcome View
@@ -696,6 +699,20 @@ impl WinTinApp {
                     self.palette.terminal_fg(),
                 );
             }
+        }
+
+        // Paint subtle vertically centered resize grip on the sidebar divider.
+        if let Some(center) = sidebar_divider_center {
+            let near_divider = ctx.input(|i| {
+                i.pointer
+                    .hover_pos()
+                    .is_some_and(|p| (p.x - center.x).abs() <= 6.0)
+            });
+            let layer = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                Id::unique("wintin_sidebar_resize_grip"),
+            ));
+            paint_resize_grip(&layer, center, true, near_divider, &self.palette);
         }
 
         // 5. Centered Profiles Modal (`Ctrl+K`)
@@ -883,12 +900,13 @@ impl WinTinApp {
                     });
                 }
 
-                // 5-way Drag Compass overlay when dragging a tab over this pane (internal or from detached window)
+                // 5-way Drag Compass overlay when dragging a tab, or full-edge drop preview
+                // when dragging a popped-out OS window back over this pane.
                 if let Some((src_leaf, drag_tab)) = self.dock.dragging_tab.clone() {
                     if let Some(pointer) = ui.input(|i| i.pointer.hover_pos()) {
                         if body_rect.contains(pointer) {
                             let hovered_zone =
-                                paint_five_way_compass(ui, body_rect, pointer, &self.palette);
+                                paint_five_way_compass(ui, body_rect, pointer, &self.palette, true);
                             if ui.input(|i| i.pointer.primary_released()) {
                                 if let Some(zone) = hovered_zone {
                                     *pending_drop = Some((src_leaf, drag_tab, leaf_id, zone));
@@ -899,7 +917,7 @@ impl WinTinApp {
                 } else if let Some((_ses_id, local_pos)) = detached_local_pos {
                     if body_rect.contains(local_pos) {
                         if let Some(zone) =
-                            paint_five_way_compass(ui, body_rect, local_pos, &self.palette)
+                            paint_five_way_compass(ui, body_rect, local_pos, &self.palette, false)
                         {
                             self.detached_drop_target = Some((leaf_id, zone));
                         }
@@ -1196,12 +1214,13 @@ impl WinTinApp {
             }
 
             let mut should_dock = false;
+            let mut should_close = false;
             let main_rect = self.main_inner_rect;
 
             ctx.show_viewport_immediate(vp_id, builder, |ui, _class| {
                 let vp_ctx = ui.ctx().clone();
                 if vp_ctx.input(|i| i.viewport().close_requested()) {
-                    should_dock = true;
+                    should_close = true;
                 }
                 if let Some(idx) = self.engine.find_session_by_id(ses_id) {
                     self.engine.sessions[idx].unread_lines = 0;
@@ -1214,12 +1233,14 @@ impl WinTinApp {
                 }
 
                 // Track dragging this popped-out OS window by its native titlebar back over
-                // the main window to show the 5-way drag compass and dock on release.
+                // the main window using the live OS cursor position for effortless edge/center docking.
                 if let Some(outer) = vp_ctx.input(|i| i.viewport().outer_rect) {
                     let prev = self.detached_outer_rects.insert(ses_id, outer);
                     let moved = prev.is_some_and(|p| (p.min - outer.min).length_sq() > 1.0);
                     let lmb_down = is_primary_mouse_down();
-                    let anchor = Pos2::new(outer.center().x, outer.min.y + 16.0);
+                    let ppp = ctx.pixels_per_point().max(0.5);
+                    let anchor = get_global_cursor_pos(ppp)
+                        .unwrap_or_else(|| Pos2::new(outer.center().x, outer.min.y + 16.0));
                     let was_dragging = self
                         .detached_drag
                         .is_some_and(|(drag_id, _)| drag_id == ses_id);
@@ -1243,14 +1264,38 @@ impl WinTinApp {
                 }
 
                 let salt = format!("detached_ses_{ses_id}");
+                let docking_now = self.detached_drag.is_some_and(|(drag_id, anchor)| {
+                    drag_id == ses_id && main_rect.is_some_and(|mr| mr.contains(anchor))
+                });
                 egui::CentralPanel::default()
                     .frame(egui::Frame::NONE)
                     .show(ui, |ui| {
                         self.render_session_body(ui, &vp_ctx, ses_id, &salt);
+                        if docking_now {
+                            let r = vp_ctx.content_rect();
+                            let layer = vp_ctx.layer_painter(egui::LayerId::new(
+                                egui::Order::Foreground,
+                                Id::unique((&salt, "dock_ready_overlay")),
+                            ));
+                            layer.rect_filled(r, 0.0, self.palette.backdrop_fill());
+                            layer.rect_stroke(
+                                r.shrink(2.0),
+                                CornerRadius::same(4),
+                                Stroke::new(2.0, self.palette.highlight_border()),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
                     });
             });
 
-            if should_dock {
+            if should_close {
+                self.detached_sessions.remove(&ses_id);
+                self.detached_positions.remove(&ses_id);
+                self.detached_outer_rects.remove(&ses_id);
+                self.engine
+                    .handle_session_closed(&ses_name, Some("Closed by user"));
+                self.process_engine_events();
+            } else if should_dock {
                 self.detached_positions.remove(&ses_id);
                 self.detached_outer_rects.remove(&ses_id);
                 if let Some((leaf_id, zone)) = self.detached_drop_target.take() {
@@ -1675,4 +1720,24 @@ fn is_primary_mouse_down() -> bool {
 #[cfg(not(windows))]
 fn is_primary_mouse_down() -> bool {
     false
+}
+
+#[cfg(windows)]
+fn get_global_cursor_pos(pixels_per_point: f32) -> Option<Pos2> {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
+    let mut pt = POINT { x: 0, y: 0 };
+    if unsafe { GetCursorPos(&mut pt) } != 0 {
+        Some(Pos2::new(
+            pt.x as f32 / pixels_per_point,
+            pt.y as f32 / pixels_per_point,
+        ))
+    } else {
+        None
+    }
+}
+
+#[cfg(not(windows))]
+fn get_global_cursor_pos(_pixels_per_point: f32) -> Option<Pos2> {
+    None
 }

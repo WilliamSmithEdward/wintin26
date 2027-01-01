@@ -2,7 +2,7 @@
 //! completion, Shift+Enter multi-line batching, password masking, WinTin `VK_*`
 //! key macros, and full Windows UIA / AccessKit automation support.
 
-use crate::theme::{card_frame, chip, ThemePalette};
+use crate::theme::{card_frame, ThemePalette};
 use egui::{
     Align2, CornerRadius, FontId, Id, Key, Modifiers, Pos2, Rect, RichText, Sense, Stroke, Ui,
     Vec2,
@@ -398,19 +398,7 @@ pub fn show_input_bar(
     );
 
     let outer_margin = 8.0f32;
-    let mut box_rect = bar_rect.shrink(outer_margin);
-    if password_mode {
-        let badge_rect = Rect::from_min_max(
-            box_rect.min,
-            Pos2::new((box_rect.min.x + 76.0).min(box_rect.max.x), box_rect.max.y),
-        );
-        ui.scope_builder(egui::UiBuilder::new().max_rect(badge_rect), |ui| {
-            ui.horizontal_centered(|ui| {
-                chip(ui, "Password", palette.muted_fg(), palette);
-            });
-        });
-        box_rect.min.x = (badge_rect.max.x + 6.0).min(box_rect.max.x - 40.0);
-    }
+    let box_rect = bar_rect.shrink(outer_margin);
 
     let is_focused = ui.memory(|m| m.has_focus(input_id));
     if modal_open && is_focused {
