@@ -32,6 +32,7 @@ pub enum TerminalAction {
     ClearBuffer,
     FocusInput,
     OpenUrl(String),
+    MatchMainWindowSize,
 }
 
 /// Persistent view state for a terminal viewport (scroll lock, selection, search).
@@ -221,6 +222,7 @@ pub fn show_terminal_viewport(
     font_size: f32,
     line_height_mult: f32,
     raw_ansi_mode: bool,
+    is_popout: bool,
 ) -> (Vec<TerminalAction>, usize) {
     let mut actions = Vec::new();
     state.sync_buffer_changes(buffer);
@@ -398,6 +400,13 @@ pub fn show_terminal_viewport(
                     state.clear_selection();
                     actions.push(TerminalAction::ClearBuffer);
                     ui.close();
+                }
+                if is_popout {
+                    ui.separator();
+                    if ui.button("Make same size as main window").clicked() {
+                        actions.push(TerminalAction::MatchMainWindowSize);
+                        ui.close();
+                    }
                 }
             });
         }

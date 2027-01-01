@@ -1113,7 +1113,7 @@ impl WinTinApp {
         match tab {
             TabId::Session(ses_id) => {
                 let salt = format!("pane_{leaf_id}_ses_{ses_id}");
-                self.render_session_body(ui, ctx, *ses_id, &salt);
+                self.render_session_body(ui, ctx, *ses_id, &salt, false);
             }
             TabId::ChildWindow(win_id) => {
                 let wid = (*win_id).min(self.engine.windows.len() - 1);
@@ -1128,6 +1128,7 @@ impl WinTinApp {
                     self.settings.font_size,
                     self.settings.line_height_mult,
                     self.settings.raw_ansi_mode,
+                    false,
                 );
                 self.last_visible_rows = visible_rows;
                 expose_console_uia_node(ui, &self.engine.windows[wid].buffer, &salt);
@@ -1138,7 +1139,14 @@ impl WinTinApp {
 
     /// Shared DRY renderer for a live session's terminal viewport, UIA nodes, and command bar
     /// (used identically by docked split panes and detached OS windows).
-    fn render_session_body(&mut self, ui: &mut Ui, ctx: &Context, ses_id: u64, salt: &str) {
+    fn render_session_body(
+        &mut self,
+        ui: &mut Ui,
+        ctx: &Context,
+        ses_id: u64,
+        salt: &str,
+        is_popout: bool,
+    ) {
         let Some(ses_idx) = self.engine.find_session_by_id(ses_id) else {
             return;
         };
@@ -1196,6 +1204,7 @@ impl WinTinApp {
                 self.settings.font_size,
                 self.settings.line_height_mult,
                 self.settings.raw_ansi_mode,
+                is_popout,
             );
             self.session_terminal_states.insert(ses_id, view_state);
             self.last_visible_rows = visible_rows;
@@ -1476,7 +1485,7 @@ impl WinTinApp {
                 egui::CentralPanel::default()
                     .frame(egui::Frame::NONE)
                     .show(ui, |ui| {
-                        self.render_session_body(ui, &vp_ctx, ses_id, &salt);
+                        self.render_session_body(ui, &vp_ctx, ses_id, &salt, true);
                         if docking_now {
                             let r = vp_ctx.content_rect();
                             let layer = vp_ctx.layer_painter(egui::LayerId::new(
@@ -1663,6 +1672,19 @@ impl WinTinApp {
                 TerminalAction::OpenUrl(url) => {
                     ctx.copy_text(url.clone());
                     self.set_toast(format!("Copied URL: {url}"));
+                }
+                TerminalAction::MatchMainWindowSize => {
+                    if let Some(sz) = self
+                        .last_active_surface_size
+                        .or_else(|| self.main_inner_rect.map(|r| r.size()))
+                    {
+                        let target = Vec2::new(sz.x.max(480.0), sz.y.max(320.0));
+                        if let Some(idx) = ses_idx.filter(|&i| i < self.engine.sessions.len()) {
+                            let id = self.engine.sessions[idx].id;
+                            self.detached_sizes.insert(id, target);
+                        }
+                        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(target));
+                    }
                 }
             }
         }
