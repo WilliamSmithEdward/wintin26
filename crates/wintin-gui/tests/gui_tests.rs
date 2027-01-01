@@ -316,8 +316,8 @@ fn gui_uia_automation_submission_profile_inheritance_and_session_isolation() {
         [harness.state().engine.find_session_index("payne").unwrap()];
     assert!(payne_after.buffer.lines().iter().any(|l| l.plain == "look"));
 
-    // Verify configurable UIA tail lines (default 300, caller-adjustable via SetValue)
-    // and monotonic `ver=` / `tail=` fields in `Session status (payne)`.
+    // Verify configurable UIA tail lines (default 300), incremental `since=<seq>` delta reads,
+    // selective `find=` / `regex=` search (all lines & `last=X`), and `ver=`/`seq=`/`mode=` status fields.
     for n in 1..=20 {
         harness
             .state_mut()
@@ -330,29 +330,34 @@ fn gui_uia_automation_submission_profile_inheritance_and_session_isolation() {
         .value()
         .unwrap_or_default()
         .to_string();
-    assert!(status_val.contains("tail=300;"), "status_val={status_val}");
+    assert!(status_val.contains("mode=tail:300;"), "status_val={status_val}");
     assert!(status_val.contains("ver="), "status_val={status_val}");
+    assert!(status_val.contains("seq="), "status_val={status_val}");
+    assert!(status_val.contains("aliases="), "status_val={status_val}");
 
     let tail_id = egui::Id::unique((salt.as_str(), "uia_tail_lines"));
-    harness
-        .input_mut()
-        .events
-        .push(egui::Event::AccessKitActionRequest(
-            egui::accesskit::ActionRequest {
-                action: egui::accesskit::Action::SetValue,
-                target_tree: egui::accesskit::TreeId::ROOT,
-                target_node: tail_id.accesskit_id(),
-                data: Some(egui::accesskit::ActionData::Value("5".into())),
-            },
-        ));
-    harness.run_steps(2);
+    let set_query = |h: &mut Harness<'_, WinTinApp>, q: &str| {
+        h.input_mut()
+            .events
+            .push(egui::Event::AccessKitActionRequest(
+                egui::accesskit::ActionRequest {
+                    action: egui::accesskit::Action::SetValue,
+                    target_tree: egui::accesskit::TreeId::ROOT,
+                    target_node: tail_id.accesskit_id(),
+                    data: Some(egui::accesskit::ActionData::Value(q.into())),
+                },
+            ));
+        h.run_steps(2);
+    };
 
+    // 1. Tail mode: last 5 lines
+    set_query(&mut harness, "5");
     let status_after = harness
         .get_by_label("Session status (payne)")
         .value()
         .unwrap_or_default()
         .to_string();
-    assert!(status_after.contains("tail=5;"), "status_after={status_after}");
+    assert!(status_after.contains("mode=tail:5;"), "status_after={status_after}");
     let out_after = harness
         .get_by_label("Terminal output (payne)")
         .value()
@@ -361,6 +366,52 @@ fn gui_uia_automation_submission_profile_inheritance_and_session_isolation() {
     assert_eq!(out_after.split('\n').count(), 5, "out_after={out_after}");
     assert!(out_after.contains("room line 20"));
     assert!(!out_after.contains("room line 1\n"));
+
+    // 2. Incremental delta mode (`since=<seq>`): only newly appended lines returned
+    let cur_seq = {
+        let ses = &harness.state().engine.sessions
+            [harness.state().engine.find_session_index("payne").unwrap()];
+        wintin_core::search::effective_seq(&ses.buffer)
+    };
+    set_query(&mut harness, &format!("since={cur_seq}"));
+    harness
+        .state_mut()
+        .engine
+        .feed_mud_text("payne", "A goblin tells you 'hello'\r\n");
+    harness.run_steps(2);
+    let delta_out = harness
+        .get_by_label("Terminal output (payne)")
+        .value()
+        .unwrap_or_default()
+        .to_string();
+    assert!(delta_out.contains("A goblin tells you 'hello'"), "delta_out={delta_out}");
+    assert!(!delta_out.contains("room line 20"), "delta_out={delta_out}");
+
+    // 3. Selective regex search across all lines (`regex=`) and scoped (`last=`)
+    set_query(&mut harness, "regex=room line (18|20)$|tells you");
+    let regex_out = harness
+        .get_by_label("Terminal output (payne)")
+        .value()
+        .unwrap_or_default()
+        .to_string();
+    assert!(regex_out.contains("room line 18"), "regex_out={regex_out}");
+    assert!(regex_out.contains("room line 20"), "regex_out={regex_out}");
+    assert!(regex_out.contains("A goblin tells you 'hello'"), "regex_out={regex_out}");
+    assert!(!regex_out.contains("room line 19"), "regex_out={regex_out}");
+
+    // Scoped substring search (`find=...; last=3`) excludes older lines
+    set_query(&mut harness, "find=room line; last=3");
+    let find_out = harness
+        .get_by_label("Terminal output (payne)")
+        .value()
+        .unwrap_or_default()
+        .to_string();
+    assert!(!find_out.contains("room line 1\n"), "find_out={find_out}");
+    assert!(find_out.contains("room line 20"), "find_out={find_out}");
+
+    // ReDoS safety sanity check on pathological pattern
+    let re = wintin_core::search::MiniRegex::compile("(a+)+b", false).unwrap();
+    assert!(!re.is_match(&"a".repeat(40)));
 }
 
 #[test]

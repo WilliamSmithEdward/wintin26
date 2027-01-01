@@ -29,17 +29,14 @@ use egui::{
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use wintin_core::files::format_session_diff_file;
 use wintin_core::msp::{resolve_safe_sound_path, MspAction};
+use wintin_core::search::{effective_seq, UiaOutputQuery, UIA_DEFAULT_TAIL_LINES};
 use wintin_core::session::CommonLists;
 use wintin_core::telnet::{net_channel, NetMessage, TcpTransport};
 use wintin_core::{EngineEvent, ScreenBuffer, WinTinEngine, WIN_INPUT, WIN_MAIN};
-
-/// Default plain-text lines exposed via each session's UIA `Terminal output` node.
-const UIA_TRANSCRIPT_DEFAULT_LINES: usize = 300;
-/// Maximum configurable lines exposed via UIA `Output tail lines (<name>)`.
-const UIA_TRANSCRIPT_MAX_LINES: usize = 5000;
 
 #[derive(Debug, Clone)]
 struct SessionScriptBinding {
@@ -57,19 +54,24 @@ struct UiaSessionCache {
     tick_sec: Option<u64>,
     panel0: String,
     panel1: String,
-    tail_lines: usize,
-    cached_tail_lines: usize,
+    aliases_len: usize,
+    actions_len: usize,
+    vars_len: usize,
+    query: UiaOutputQuery,
+    cached_query: Option<UiaOutputQuery>,
     session_name: String,
     status_label: String,
     output_label: String,
     tail_lines_label: String,
-    tail_lines_val: String,
+    query_val: String,
     status_val: String,
     transcript: String,
 }
 
 impl Default for UiaSessionCache {
     fn default() -> Self {
+        let q = UiaOutputQuery::default();
+        let query_val = q.display_value();
         Self {
             buffer_version: 0,
             connected: false,
@@ -78,13 +80,16 @@ impl Default for UiaSessionCache {
             tick_sec: None,
             panel0: String::new(),
             panel1: String::new(),
-            tail_lines: UIA_TRANSCRIPT_DEFAULT_LINES,
-            cached_tail_lines: 0,
+            aliases_len: 0,
+            actions_len: 0,
+            vars_len: 0,
+            query: q,
+            cached_query: None,
             session_name: String::new(),
             status_label: String::new(),
             output_label: String::new(),
             tail_lines_label: String::new(),
-            tail_lines_val: UIA_TRANSCRIPT_DEFAULT_LINES.to_string(),
+            query_val,
             status_val: String::new(),
             transcript: String::new(),
         }
@@ -131,6 +136,7 @@ pub struct WinTinApp {
     net_tx: Sender<NetMessage>,
     net_rx: Receiver<NetMessage>,
     egui_ctx: Option<Context>,
+    detached_vp_ids: Arc<Mutex<Vec<ViewportId>>>,
 }
 
 impl WinTinApp {
@@ -219,6 +225,7 @@ impl WinTinApp {
             net_tx,
             net_rx,
             egui_ctx,
+            detached_vp_ids: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -261,6 +268,12 @@ impl WinTinApp {
             .retain(|id, _| live_ids.contains(id));
         self.session_uia_cache
             .retain(|id, _| live_ids.contains(id));
+        if let Ok(mut vps) = self.detached_vp_ids.lock() {
+            vps.clear();
+            for &id in &self.detached_sessions {
+                vps.push(ViewportId::from_hash_of(("wintin_detached_session", id)));
+            }
+        }
 
         // Remove dock tabs for closed or detached sessions, and closed child windows.
         for tab in self.dock.all_tabs() {
@@ -387,10 +400,16 @@ impl WinTinApp {
                     host,
                     port,
                 } => {
+                    let detached_vps = self.detached_vp_ids.clone();
                     let wake: Option<Box<dyn Fn() + Send + 'static>> =
                         self.egui_ctx.clone().map(|ctx| {
                             Box::new(move || {
                                 ctx.request_repaint();
+                                if let Ok(vps) = detached_vps.lock() {
+                                    for &vp in vps.iter() {
+                                        ctx.request_repaint_of(vp);
+                                    }
+                                }
                             }) as Box<dyn Fn() + Send + 'static>
                         });
                     match TcpTransport::connect(
@@ -1964,11 +1983,11 @@ fn expose_session_uia_nodes(
     let _ = ui.interact(rect, output_id, Sense::hover());
     let _ = ui.interact(Rect::from_min_size(rect.min, Vec2::ZERO), tail_lines_id, Sense::hover());
 
-    // Allow UIA callers (Cubit) to optionally set the desired line count via
-    // `ValuePattern.SetValue("50")` / `"1000"` / `"lines=500"` / `"default"` on
-    // `Output tail lines (<name>)` without stealing focus.
+    // Allow UIA callers (Cubit) to configure tail lines, incremental `since=<seq>`
+    // delta reads, or selective `find=` / `regex=` searches (all lines by default or
+    // `last=<X>`) via `ValuePattern.SetValue` on `Output tail lines (<name>)`.
     let target_tail_node = tail_lines_id.accesskit_id();
-    let mut new_tail_lines: Option<usize> = None;
+    let mut new_query: Option<UiaOutputQuery> = None;
     ui.input_mut(|i| {
         let mut remove_idx = None;
         for (idx, ev) in i.events.iter().enumerate() {
@@ -1981,20 +2000,7 @@ fn expose_session_uia_nodes(
                     )
                 {
                     if let Some(egui::accesskit::ActionData::Value(val)) = &req.data {
-                        let raw = val.trim();
-                        let parsed = if raw.eq_ignore_ascii_case("default") || raw.is_empty() {
-                            Some(UIA_TRANSCRIPT_DEFAULT_LINES)
-                        } else {
-                            let digits = raw
-                                .strip_prefix("lines=")
-                                .or_else(|| raw.strip_prefix("tail="))
-                                .unwrap_or(raw)
-                                .trim();
-                            digits.parse::<usize>().ok()
-                        };
-                        if let Some(n) = parsed {
-                            new_tail_lines = Some(n.clamp(1, UIA_TRANSCRIPT_MAX_LINES));
-                        }
+                        new_query = UiaOutputQuery::parse(val);
                         remove_idx = Some(idx);
                         break;
                     }
@@ -2006,10 +2012,10 @@ fn expose_session_uia_nodes(
         }
     });
 
-    if let Some(n) = new_tail_lines {
-        if cache.tail_lines != n {
-            cache.tail_lines = n;
-            cache.tail_lines_val = n.to_string();
+    if let Some(q) = new_query {
+        if cache.query != q {
+            cache.query_val = q.display_value();
+            cache.query = q;
             ui.ctx().request_repaint();
         }
     }
@@ -2022,17 +2028,25 @@ fn expose_session_uia_nodes(
     }
 
     let buf_ver = ses.buffer.version();
+    let seq = effective_seq(&ses.buffer);
     let pw = engine.is_password_mode_for(Some(ses_idx));
     let tick_sec = ses.tickstatus.then_some(engine.sec_to_tick);
+    let aliases_len = ses.aliases.len();
+    let actions_len = ses.actions.len();
+    let vars_len = ses.myvars.len();
+    let query_changed = cache.cached_query.as_ref() != Some(&cache.query);
 
     if cache.buffer_version != buf_ver
-        || cache.cached_tail_lines != cache.tail_lines
+        || query_changed
         || cache.connected != ses.connected
         || cache.unread_lines != ses.unread_lines
         || cache.password_mode != pw
         || cache.tick_sec != tick_sec
         || cache.panel0 != engine.panels[0]
         || cache.panel1 != engine.panels[1]
+        || cache.aliases_len != aliases_len
+        || cache.actions_len != actions_len
+        || cache.vars_len != vars_len
         || cache.status_val.is_empty()
     {
         let last_nonempty = ses
@@ -2044,29 +2058,30 @@ fn expose_session_uia_nodes(
             .map(|l| l.plain.as_str())
             .unwrap_or("");
         cache.status_val = format!(
-            "session={}; host={}:{}; connected={}; password_mode={}; ver={}; tail={}; lines={}; unread={}; tick={}; panel1={}; panel2={}; prompt={}",
+            "session={}; host={}:{}; connected={}; password_mode={}; ver={}; seq={}; mode={}; lines={}; unread={}; tick={}; aliases={}; actions={}; vars={}; panel1={}; panel2={}; prompt={}",
             ses.name,
             ses.host,
             ses.port,
             ses.connected,
             pw,
             buf_ver,
-            cache.tail_lines,
+            seq,
+            cache.query.status_tag(),
             ses.buffer.len(),
             ses.unread_lines,
             tick_sec
                 .map(|t| t.to_string())
                 .unwrap_or_else(|| "off".to_string()),
+            aliases_len,
+            actions_len,
+            vars_len,
             engine.panels[0],
             engine.panels[1],
             last_nonempty
         );
-        if cache.buffer_version != buf_ver
-            || cache.cached_tail_lines != cache.tail_lines
-            || cache.transcript.is_empty()
-        {
-            cache.transcript = tail_plain_transcript(&ses.buffer, cache.tail_lines);
-            cache.cached_tail_lines = cache.tail_lines;
+        if cache.buffer_version != buf_ver || query_changed {
+            cache.transcript = cache.query.execute(&ses.buffer);
+            cache.cached_query = Some(cache.query.clone());
         }
         cache.buffer_version = buf_ver;
         cache.connected = ses.connected;
@@ -2075,6 +2090,9 @@ fn expose_session_uia_nodes(
         cache.tick_sec = tick_sec;
         cache.panel0 = engine.panels[0].clone();
         cache.panel1 = engine.panels[1].clone();
+        cache.aliases_len = aliases_len;
+        cache.actions_len = actions_len;
+        cache.vars_len = vars_len;
     }
 
     ui.ctx().accesskit_node_builder(status_id, |node| {
@@ -2090,7 +2108,7 @@ fn expose_session_uia_nodes(
     ui.ctx().accesskit_node_builder(tail_lines_id, |node| {
         node.set_role(egui::accesskit::Role::TextInput);
         node.set_label(cache.tail_lines_label.as_str());
-        node.set_value(cache.tail_lines_val.as_str());
+        node.set_value(cache.query_val.as_str());
         node.add_action(egui::accesskit::Action::SetValue);
     });
 }
@@ -2099,31 +2117,12 @@ fn expose_console_uia_node(ui: &mut Ui, buf: &ScreenBuffer, salt: &str) {
     let rect = ui.max_rect();
     let output_id = Id::unique((salt, "uia_console_output"));
     let _ = ui.interact(rect, output_id, Sense::hover());
-    let transcript = tail_plain_transcript(buf, UIA_TRANSCRIPT_DEFAULT_LINES);
+    let transcript = UiaOutputQuery::Tail(UIA_DEFAULT_TAIL_LINES).execute(buf);
     ui.ctx().accesskit_node_builder(output_id, |node| {
         node.set_label("Terminal output");
         node.set_value(transcript);
         node.set_read_only();
     });
-}
-
-fn tail_plain_transcript(buf: &ScreenBuffer, max_lines: usize) -> String {
-    let total = buf.len();
-    let start = total.saturating_sub(max_lines);
-    let slice = buf.lines();
-    let cap: usize = slice
-        .iter()
-        .skip(start)
-        .map(|l| l.plain.len() + 1)
-        .sum();
-    let mut out = String::with_capacity(cap);
-    for (idx, line) in slice.iter().skip(start).enumerate() {
-        if idx > 0 {
-            out.push('\n');
-        }
-        out.push_str(&line.plain);
-    }
-    out
 }
 
 fn apply_settings_to_engine(settings: &AppSettings, engine: &mut WinTinEngine) {

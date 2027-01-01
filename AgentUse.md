@@ -26,8 +26,8 @@ Every live session viewport (both in docked split panes and in detached OS windo
 | `Command input (<session_name>)` | Text input | Send commands to `<session_name>` |
 | `Send` | Button (invisible UIA target) | Submit current command input (UIA `InvokePattern`) |
 | `Session status (<session_name>)` | Read-only value | Machine-readable state summary |
-| `Terminal output (<session_name>)` | Read-only value | Last `N` ANSI-stripped plain-text lines (default `300`, newline-separated) |
-| `Output tail lines (<session_name>)` | Text input (invisible UIA target) | Optional line-count control (`1..=5000`, default `300`); call `SetValue("50")` or `SetValue("default")` without focusing |
+| `Terminal output (<session_name>)` | Read-only value | ANSI-stripped plain-text output matching the active query (default: last `300` lines) |
+| `Output tail lines (<session_name>)` | Text input (invisible UIA target) | Query control (`300`, `since=<seq>`, `find=...`, `regex=...`) via `SetValue` without focusing |
 
 When no session tab is open (Welcome view), the bottom input bar exposes `Command input` and `Send`.
 
@@ -36,12 +36,22 @@ When no session tab is open (Welcome view), the bottom input bar exposes `Comman
 Semicolon-separated key-value pairs exposed as the node's UIA `Value`:
 
 ```text
-session=<name>; host=<host>:<port>; connected=<bool>; password_mode=<bool>; ver=<u64>; tail=<tail_lines>; lines=<total_lines>; unread=<count>; tick=<secs|off>; panel1=<text>; panel2=<text>; prompt=<latest_nonempty_line>
+session=<name>; host=<host>:<port>; connected=<bool>; password_mode=<bool>; ver=<u64>; seq=<u64>; mode=<mode>; lines=<total_lines>; unread=<count>; tick=<secs|off>; aliases=<n>; actions=<n>; vars=<n>; panel1=<text>; panel2=<text>; prompt=<latest_nonempty_line>
 ```
 
+### Fast Delta Reads & Selective Search (`Output tail lines (<session_name>)`)
+
+Call `ValuePattern.SetValue` on `Output tail lines (<session_name>)` (no focus needed) to control what `Terminal output (<session_name>)` returns:
+
+- **Tail (default `300`)**: `"300"`, `"lines=50"`, `"tail=100"`, or `"default"` (`1..=5000` lines).
+- **Incremental delta (lowest latency)**: `"since=<seq>"` (using `seq=<u64>` from `Session status (<session_name>)`) returns **only lines appended after `<seq>`**, eliminating client-side diffing and large IPC reads.
+- **Substring search (all lines by default)**: `"find=tells you"` or with options `"find=tells you; last=500; limit=50; case=1; ctx=1"`.
+- **Regex search (all lines by default, linear-time / ReDoS-safe)**: `"regex=^\\d+H \\d+V|tells you"` or `"regex=You receive \\d+ experience; last=1000; limit=50; ctx=1"`.
+  - Search results are prefixed with their monotonic sequence number `[<seq>] <line>` in chronological order (`last=all` or omitted searches the entire scrollback buffer; `case=0` case-insensitive by default; `ctx=0..10` adds surrounding context lines).
+
 Tips for lowest-latency polling:
-- Poll `Session status (<session_name>)` first (~150 bytes) and check `ver=<u64>` (a monotonic counter that increments on every buffer change, even after scrollback hits capacity). Skip reading `Terminal output (<session_name>)` completely whenever `ver` is unchanged.
-- Tune `Output tail lines (<session_name>)` via `ValuePattern.SetValue("40")` during fast combat loops (or `"1000"` when inspecting long room/help output, `"default"` to return to `300`) to minimize UIA IPC payload size.
+- Poll `Session status (<session_name>)` first (~180 bytes) and check `ver=<u64>` / `seq=<u64>`. Skip reading `Terminal output (<session_name>)` completely when `ver` is unchanged.
+- In active loops, set `since=<last_seq>` so each read transfers only newly arrived lines.
 - Check `password_mode=true` before sending commands so credentials are never logged or misrouted.
 - Use `prompt=<latest_nonempty_line>` to read HP/Mana/Movement/Exits directly without parsing the full transcript.
 
