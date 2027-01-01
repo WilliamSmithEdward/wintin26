@@ -16,3 +16,7 @@ When developing or modifying any GUI feature in WinTin26, always keep Cubit's ab
 - **Less is more**: Avoid superfluous helper text, tutorial hints, redundant toolbar buttons, and duplicate styling code.
 - **DRY**: Reuse shared widget and frame builders from `crates/wintin-gui/src/theme.rs` instead of repeating ad-hoc `Frame`/`Button`/`Window` setup.
 - **Matched monospace fonts**: Always pair Regular and Bold from the same font family so ANSI bold spans never shift baseline or cell width.
+
+## Build Workflow
+
+- **Rebuild on push / PR to GitHub**: Whenever pushing or opening/merging a PR to GitHub, force-kill any running `wintin26.exe` sessions (`Stop-Process -Name wintin26 -Force -ErrorAction SilentlyContinue`) and run `cargo build --release --offline` so `target/release/wintin26.exe` stays in sync with the pushed/merged code.

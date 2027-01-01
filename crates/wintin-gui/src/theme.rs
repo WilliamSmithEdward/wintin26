@@ -212,7 +212,7 @@ impl ThemePalette {
         v.menu_corner_radius = CornerRadius::same(6);
         v.window_stroke = Stroke::new(1.0, border);
         v.selection.bg_fill = Self::rgba(self.selection_bg);
-        v.selection.stroke = Stroke::new(1.0, Color32::from_rgb(104, 104, 114));
+        v.selection.stroke = Stroke::new(1.3, Color32::from_rgb(142, 146, 158));
         v.text_cursor.stroke = Stroke::new(1.5, fg);
         v.hyperlink_color = fg;
         v.interact_cursor = Some(CursorIcon::PointingHand);

@@ -17,6 +17,7 @@ fn main() -> eframe::Result {
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("WinTin26")
+            .with_icon(wintin_gui::app_icon())
             .with_inner_size([1180.0, 760.0])
             .with_min_inner_size([720.0, 480.0]),
         ..Default::default()

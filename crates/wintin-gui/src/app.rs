@@ -7,20 +7,19 @@
 //! - Per-session UIA / AccessKit nodes (`Command input`, `Send`, `Session status`, `Terminal output`)
 
 use crate::dock::{
-    handle_splitter, paint_five_way_compass, DockNode, DockState, DropZone, SplitDir, TabId,
+    draw_tab_pill, handle_splitter, paint_five_way_compass, DockNode, DockState, DropZone,
+    SplitDir, TabId,
 };
 use crate::fonts::configure_fonts;
 use crate::input_bar::{show_input_bar, InputBarAction, InputBarState};
 use crate::sidebar::{
-    show_profile_editor_tab, show_sidebar, ProfileSelection, SidebarAction, SidebarState,
-    SidebarTab,
+    show_profiles_modal, show_sidebar, ProfileSelection, SidebarAction, SidebarState, SidebarTab,
 };
 use crate::sound::SoundPlayer;
 use crate::storage::{AppSettings, LaunchSpec};
 use crate::terminal_view::{show_terminal_viewport, TerminalAction, TerminalViewState};
 use crate::theme::{
-    apply_style, chip, primary_button, secondary_button, sidebar_toggle_button, surface_frame,
-    ThemePalette,
+    apply_style, primary_button, sidebar_toggle_button, ThemePalette,
 };
 use egui::{
     Color32, Context, CornerRadius, Id, Key, Margin, Modifiers, Pos2, Rect, RichText, Sense,
@@ -50,6 +49,10 @@ pub struct WinTinApp {
     pub session_input_states: HashMap<u64, InputBarState>,
     pub session_titles: HashMap<u64, String>,
     pub detached_sessions: BTreeSet<u64>,
+    pub detached_positions: HashMap<u64, Pos2>,
+    pub detached_drag: Option<(u64, Pos2)>,
+    pub detached_drop_target: Option<(u64, DropZone)>,
+    pub main_inner_rect: Option<Rect>,
     pub input_state: InputBarState,
 
     pub persist_settings: bool,
@@ -131,6 +134,10 @@ impl WinTinApp {
             session_input_states: HashMap::new(),
             session_titles: HashMap::new(),
             detached_sessions: BTreeSet::new(),
+            detached_positions: HashMap::new(),
+            detached_drag: None,
+            detached_drop_target: None,
+            main_inner_rect: None,
             input_state: InputBarState::default(),
             persist_settings,
             headless_mode: false,
@@ -190,7 +197,6 @@ impl WinTinApp {
                         self.dock.remove_tab(&tab);
                     }
                 }
-                TabId::Profiles => {}
             }
         }
 
@@ -449,16 +455,17 @@ impl WinTinApp {
         }
     }
 
-    /// Open (or focus) the in-tab Profiles editor for `sel`.
-    pub fn open_profiles_tab(&mut self, sel: ProfileSelection) {
+    /// Open the centered `Profiles` modal focused on `sel`.
+    pub fn open_profiles_modal(&mut self, sel: ProfileSelection) {
         self.sidebar.profile_sel = sel;
-        self.dock.open_or_focus(TabId::Profiles);
+        self.sidebar.show_profiles_modal = true;
     }
 
     /// Render the complete WinTin26 UI inside `ui` (shared by `eframe::App::ui`
     /// and `egui_kittest::Harness`).
     pub fn render_ui(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
+        self.main_inner_rect = ctx.input(|i| i.viewport().inner_rect);
         self.sync_visuals(&ctx);
         self.poll_background();
         self.handle_global_shortcuts(&ctx);
@@ -469,71 +476,7 @@ impl WinTinApp {
             }
         }
 
-        // 1. Single Slim Top Row: `[| ]` sidebar toggle + detached window dock chips
-        egui::Panel::top("wintin_top_bar")
-            .frame(surface_frame(&self.palette, Margin::symmetric(8, 5)))
-            .show(ui, |ui| {
-                ui.horizontal_centered(|ui| {
-                    if sidebar_toggle_button(ui, self.settings.show_sidebar, &self.palette)
-                        .on_hover_text("Toggle Sidebar (Ctrl+B)")
-                        .clicked()
-                    {
-                        self.settings.show_sidebar = !self.settings.show_sidebar;
-                        self.save_settings_if_enabled();
-                    }
-
-                    let detached_list: Vec<(u64, String)> = self
-                        .engine
-                        .sessions
-                        .iter()
-                        .filter(|s| self.detached_sessions.contains(&s.id))
-                        .map(|s| {
-                            let title = self
-                                .session_titles
-                                .get(&s.id)
-                                .cloned()
-                                .unwrap_or_else(|| s.name.clone());
-                            (s.id, title)
-                        })
-                        .collect();
-                    for (ses_id, title) in detached_list {
-                        if ui
-                            .add(secondary_button(&format!("{title} [Win]"), &self.palette))
-                            .on_hover_text("Click to dock back")
-                            .clicked()
-                        {
-                            self.dock_session(ses_id);
-                        }
-                    }
-
-                    if !self.dock.contains(&TabId::Profiles) {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .add(secondary_button("Profiles", &self.palette))
-                                .on_hover_text("Ctrl+K")
-                                .clicked()
-                            {
-                                let sel = self.sidebar.profile_sel;
-                                self.open_profiles_tab(sel);
-                            }
-                        });
-                    }
-                });
-            });
-
-        // 2. Bottom Panel: Compact Status Bar (no clock, uniform font size)
-        egui::Panel::bottom("wintin_status_bar")
-            .frame(
-                egui::Frame::new()
-                    .fill(self.palette.panel_bg())
-                    .stroke(Stroke::new(1.0, self.palette.border()))
-                    .inner_margin(Margin::symmetric(10, 5)),
-            )
-            .show(ui, |ui| {
-                self.show_status_bar(ui);
-            });
-
-        // Optional Split Input Log strip when `#split` is active
+        // 1. Optional Split Input Log strip when `#split` is active
         if self.engine.splitting {
             egui::Panel::bottom("wintin_split_input_log")
                 .resizable(true)
@@ -605,13 +548,35 @@ impl WinTinApp {
         }
 
         // 4. Central Panel: Recursive Split-Pane Dock Workspace OR Welcome View
+        //    (The `[| ]` sidebar toggle lives inline in the top-left tab strip.)
+        self.detached_drop_target = None;
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ui, |ui| {
+                let area = ui.available_rect_before_wrap();
+                let detached_local_pos = self.detached_drag.and_then(|(ses_id, global_pos)| {
+                    let main_min = self.main_inner_rect?.min;
+                    Some((ses_id, Pos2::new(global_pos.x - main_min.x, global_pos.y - main_min.y)))
+                });
+
                 if self.dock.is_empty() {
                     self.show_welcome_workspace(ui);
+                    if let Some((_ses_id, local_pos)) = detached_local_pos {
+                        if area.contains(local_pos) {
+                            ui.painter().rect_filled(
+                                area.shrink(6.0),
+                                CornerRadius::same(8),
+                                Color32::from_rgba_unmultiplied(200, 204, 214, 28),
+                            );
+                            ui.painter().rect_stroke(
+                                area.shrink(6.0),
+                                CornerRadius::same(8),
+                                Stroke::new(1.5, self.palette.accent()),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+                    }
                 } else {
-                    let area = ui.available_rect_before_wrap();
                     let mut dock_root = std::mem::replace(
                         &mut self.dock.root,
                         DockNode::Leaf {
@@ -629,6 +594,8 @@ impl WinTinApp {
                         &ctx,
                         &mut dock_root,
                         area,
+                        area.min,
+                        detached_local_pos,
                         &mut pending_drop,
                         &mut pending_close,
                         &mut pending_detach,
@@ -639,7 +606,20 @@ impl WinTinApp {
                         self.dock.drop_tab(src, tab, dst, zone);
                         self.dock.dragging_tab = None;
                     } else if !ui.input(|i| i.pointer.primary_down()) {
-                        self.dock.dragging_tab = None;
+                        // Tear off a session tab into a detached OS window when dropped outside the main window.
+                        if let Some((_src, TabId::Session(ses_id))) = self.dock.dragging_tab.take() {
+                            let pointer = ui.input(|i| i.pointer.latest_pos());
+                            let outside = pointer.is_none_or(|p| !ctx.content_rect().contains(p));
+                            if outside {
+                                if let (Some(main_rect), Some(p)) = (self.main_inner_rect, pointer) {
+                                    self.detached_positions.insert(
+                                        ses_id,
+                                        Pos2::new(main_rect.min.x + p.x - 120.0, main_rect.min.y + p.y - 24.0),
+                                    );
+                                }
+                                pending_detach = Some(ses_id);
+                            }
+                        }
                     }
 
                     if let Some(ses_id) = pending_detach {
@@ -650,7 +630,51 @@ impl WinTinApp {
                 }
             });
 
-        // 5. Detached Multi-Window Sessions (independent OS windows for Cubit UIA / dual-boxing)
+        // Paint subtle floating drag ghost pill while dragging a tab in the main window.
+        if let Some((_, ref drag_tab)) = self.dock.dragging_tab {
+            if let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) {
+                let (label, _, _) = self.tab_display_info(drag_tab);
+                let layer = ctx.layer_painter(egui::LayerId::new(
+                    egui::Order::Tooltip,
+                    egui::Id::unique("wintin_tab_drag_ghost"),
+                ));
+                let galley = layer.layout_no_wrap(
+                    label,
+                    egui::FontId::proportional(13.0),
+                    self.palette.terminal_fg(),
+                );
+                let ghost_rect = Rect::from_min_size(
+                    pos + Vec2::new(12.0, 12.0),
+                    Vec2::new(galley.size().x + 20.0, 26.0),
+                );
+                layer.rect_filled(
+                    ghost_rect,
+                    CornerRadius::same(5),
+                    Color32::from_rgba_unmultiplied(44, 44, 52, 235),
+                );
+                layer.rect_stroke(
+                    ghost_rect,
+                    CornerRadius::same(5),
+                    Stroke::new(1.0, self.palette.muted_fg()),
+                    egui::StrokeKind::Inside,
+                );
+                layer.galley(
+                    Pos2::new(
+                        ghost_rect.min.x + 10.0,
+                        (ghost_rect.center().y - galley.size().y * 0.5).round(),
+                    ),
+                    galley,
+                    self.palette.terminal_fg(),
+                );
+            }
+        }
+
+        // 5. Centered Profiles Modal (`Ctrl+K`)
+        let modal_actions =
+            show_profiles_modal(&ctx, &mut self.settings, &mut self.sidebar, &self.palette);
+        self.handle_sidebar_actions(&ctx, modal_actions);
+
+        // 6. Detached Multi-Window Sessions (independent OS windows for Cubit UIA / dual-boxing)
         self.render_detached_windows(&ctx);
     }
 
@@ -661,6 +685,8 @@ impl WinTinApp {
         ctx: &Context,
         node: &mut DockNode,
         rect: Rect,
+        workspace_origin: Pos2,
+        detached_local_pos: Option<(u64, Pos2)>,
         pending_drop: &mut Option<(u64, TabId, u64, DropZone)>,
         pending_close: &mut Option<TabId>,
         pending_detach: &mut Option<u64>,
@@ -693,6 +719,8 @@ impl WinTinApp {
                             ctx,
                             first,
                             r1,
+                            workspace_origin,
+                            detached_local_pos,
                             pending_drop,
                             pending_close,
                             pending_detach,
@@ -703,6 +731,8 @@ impl WinTinApp {
                             ctx,
                             second,
                             r2,
+                            workspace_origin,
+                            detached_local_pos,
                             pending_drop,
                             pending_close,
                             pending_detach,
@@ -726,6 +756,8 @@ impl WinTinApp {
                             ctx,
                             first,
                             r1,
+                            workspace_origin,
+                            detached_local_pos,
                             pending_drop,
                             pending_close,
                             pending_detach,
@@ -736,6 +768,8 @@ impl WinTinApp {
                             ctx,
                             second,
                             r2,
+                            workspace_origin,
+                            detached_local_pos,
                             pending_drop,
                             pending_close,
                             pending_detach,
@@ -752,8 +786,11 @@ impl WinTinApp {
                     *active = tabs.len() - 1;
                 }
 
-                // Pane header (draggable tab bar)
-                let header_h = 34.0f32;
+                let is_top_left_leaf = (rect.min.x - workspace_origin.x).abs() < 2.0
+                    && (rect.min.y - workspace_origin.y).abs() < 2.0;
+
+                // Pane header (draggable tab bar with clean bottom border separation)
+                let header_h = 38.0f32;
                 let header_rect = Rect::from_min_max(
                     rect.min,
                     Pos2::new(rect.max.x, (rect.min.y + header_h).min(rect.max.y)),
@@ -764,100 +801,71 @@ impl WinTinApp {
                     .rect_filled(header_rect, 0.0, self.palette.surface_bg());
                 ui.painter().line_segment(
                     [
-                        Pos2::new(header_rect.min.x, header_rect.max.y),
-                        Pos2::new(header_rect.max.x, header_rect.max.y),
+                        Pos2::new(header_rect.min.x, header_rect.max.y - 0.5),
+                        Pos2::new(header_rect.max.x, header_rect.max.y - 0.5),
                     ],
                     Stroke::new(1.0, self.palette.border()),
                 );
 
                 ui.scope_builder(
-                    egui::UiBuilder::new().max_rect(header_rect.shrink2(Vec2::new(6.0, 3.0))),
+                    egui::UiBuilder::new().max_rect(header_rect.shrink2(Vec2::new(8.0, 5.0))),
                     |ui| {
                         ui.horizontal_centered(|ui| {
-                            ui.spacing_mut().item_spacing.x = 5.0;
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            if is_top_left_leaf {
+                                if sidebar_toggle_button(
+                                    ui,
+                                    self.settings.show_sidebar,
+                                    &self.palette,
+                                )
+                                .on_hover_text("Toggle Sidebar (Ctrl+B)")
+                                .clicked()
+                                {
+                                    self.settings.show_sidebar = !self.settings.show_sidebar;
+                                    self.save_settings_if_enabled();
+                                }
+                            }
                             for (t_idx, tab) in tabs.iter().enumerate() {
                                 let is_active = t_idx == *active;
+                                let is_dragging = self
+                                    .dock
+                                    .dragging_tab
+                                    .as_ref()
+                                    .is_some_and(|(_, dt)| dt == tab);
                                 let (label, dot, unread) = self.tab_display_info(tab);
-                                let fill = if is_active {
-                                    self.palette.elevated_bg()
-                                } else {
-                                    self.palette.panel_bg()
-                                };
-                                let stroke_col = if is_active {
-                                    self.palette.muted_fg()
-                                } else {
-                                    self.palette.border()
-                                };
-
-                                let frame_resp = egui::Frame::new()
-                                    .fill(fill)
-                                    .stroke(Stroke::new(1.0, stroke_col))
-                                    .corner_radius(CornerRadius::same(5))
-                                    .inner_margin(Margin::symmetric(8, 3))
-                                    .show(ui, |ui| {
-                                        ui.horizontal_centered(|ui| {
-                                            ui.spacing_mut().item_spacing.x = 5.0;
-                                            if let Some(col) = dot {
-                                                let (r, _) = ui.allocate_exact_size(
-                                                    Vec2::new(7.0, 7.0),
-                                                    Sense::hover(),
-                                                );
-                                                ui.painter().circle_filled(r.center(), 3.5, col);
-                                            }
-                                            let txt = RichText::new(&label).color(if is_active {
-                                                self.palette.terminal_fg()
-                                            } else {
-                                                self.palette.muted_fg()
-                                            });
-                                            let lbl_resp = ui.add(
-                                                egui::Label::new(txt)
-                                                    .sense(Sense::click_and_drag()),
-                                            );
-                                            if lbl_resp.clicked() {
-                                                *active = t_idx;
-                                                self.dock.focused_leaf = leaf_id;
-                                                self.activate_tab_in_engine(tab);
-                                            }
-                                            if lbl_resp.drag_started() {
-                                                self.dock.dragging_tab =
-                                                    Some((leaf_id, tab.clone()));
-                                            }
-                                            if let TabId::Session(ses_id) = *tab {
-                                                lbl_resp.context_menu(|ui| {
-                                                    if ui.button("Pop Out to Window").clicked() {
-                                                        *pending_detach = Some(ses_id);
-                                                        ui.close();
-                                                    }
-                                                    if ui.button("Disconnect").clicked() {
-                                                        *pending_close = Some(tab.clone());
-                                                        ui.close();
-                                                    }
-                                                });
-                                            }
-                                            if unread > 0 && !is_active {
-                                                chip(
-                                                    ui,
-                                                    &unread.to_string(),
-                                                    self.palette.terminal_fg(),
-                                                    &self.palette,
-                                                );
-                                            }
-                                            if ui
-                                                .add(
-                                                    egui::Button::new(
-                                                        RichText::new("×")
-                                                            .color(self.palette.muted_fg()),
-                                                    )
-                                                    .frame(false),
-                                                )
-                                                .clicked()
-                                            {
-                                                *pending_close = Some(tab.clone());
-                                            }
-                                        });
-                                    })
-                                    .response;
-                                let _ = frame_resp;
+                                let pill = draw_tab_pill(
+                                    ui,
+                                    ("dock_tab", leaf_id, t_idx),
+                                    &label,
+                                    dot,
+                                    unread,
+                                    is_active,
+                                    is_dragging,
+                                    &self.palette,
+                                );
+                                if pill.clicked {
+                                    *active = t_idx;
+                                    self.dock.focused_leaf = leaf_id;
+                                    self.activate_tab_in_engine(tab);
+                                }
+                                if pill.drag_started {
+                                    self.dock.dragging_tab = Some((leaf_id, tab.clone()));
+                                }
+                                if pill.close_clicked {
+                                    *pending_close = Some(tab.clone());
+                                }
+                                if let TabId::Session(ses_id) = *tab {
+                                    pill.response.context_menu(|ui| {
+                                        if ui.button("Pop Out to Window").clicked() {
+                                            *pending_detach = Some(ses_id);
+                                            ui.close();
+                                        }
+                                        if ui.button("Disconnect").clicked() {
+                                            *pending_close = Some(tab.clone());
+                                            ui.close();
+                                        }
+                                    });
+                                }
                             }
                         });
                     },
@@ -872,7 +880,7 @@ impl WinTinApp {
                     });
                 }
 
-                // 5-way Drag Compass overlay when dragging a tab over this pane
+                // 5-way Drag Compass overlay when dragging a tab over this pane (internal or from detached window)
                 if let Some((src_leaf, drag_tab)) = self.dock.dragging_tab.clone() {
                     if let Some(pointer) = ui.input(|i| i.pointer.hover_pos()) {
                         if body_rect.contains(pointer) {
@@ -885,6 +893,14 @@ impl WinTinApp {
                             }
                         }
                     }
+                } else if let Some((_ses_id, local_pos)) = detached_local_pos {
+                    if body_rect.contains(local_pos) {
+                        if let Some(zone) =
+                            paint_five_way_compass(ui, body_rect, local_pos, &self.palette)
+                        {
+                            self.detached_drop_target = Some((leaf_id, zone));
+                        }
+                    }
                 }
             }
         }
@@ -892,20 +908,6 @@ impl WinTinApp {
 
     fn render_tab_body(&mut self, ui: &mut Ui, ctx: &Context, leaf_id: u64, tab: &TabId) {
         match tab {
-            TabId::Profiles => {
-                egui::ScrollArea::vertical()
-                    .id_salt(("profiles_tab_body", leaf_id))
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        let actions = show_profile_editor_tab(
-                            ui,
-                            &mut self.settings,
-                            &mut self.sidebar,
-                            &self.palette,
-                        );
-                        self.handle_sidebar_actions(ctx, actions);
-                    });
-            }
             TabId::Session(ses_id) => {
                 let salt = format!("pane_{leaf_id}_ses_{ses_id}");
                 self.render_session_body(ui, ctx, *ses_id, &salt);
@@ -940,7 +942,7 @@ impl WinTinApp {
         self.engine.sessions[ses_idx].unread_lines = 0;
         let ses_name = self.engine.sessions[ses_idx].name.clone();
         let rect = ui.max_rect();
-        let input_h = 44.0f32;
+        let input_h = 48.0f32;
         let term_rect = Rect::from_min_max(
             rect.min,
             Pos2::new(rect.max.x, (rect.max.y - input_h).max(rect.min.y)),
@@ -983,7 +985,7 @@ impl WinTinApp {
                 &mut input_state,
                 &self.palette,
                 self.settings.font_size,
-                false,
+                self.sidebar.show_profiles_modal,
             );
             self.session_input_states.insert(ses_id, input_state);
             self.handle_input_actions(Some(&ses_name), Some(ses_id), input_actions);
@@ -1009,7 +1011,6 @@ impl WinTinApp {
                 let w = &self.engine.windows[*wid];
                 (format!("#{wid} {}", w.title), Some(self.palette.muted_fg()), w.unread_lines)
             }
-            TabId::Profiles => ("Profiles".to_string(), None, 0),
         }
     }
 
@@ -1042,21 +1043,48 @@ impl WinTinApp {
                 }
                 self.dock.remove_tab(tab);
             }
-            TabId::Profiles => {
-                self.dock.remove_tab(tab);
-            }
         }
     }
 
     fn show_welcome_workspace(&mut self, ui: &mut Ui) {
         let rect = ui.available_rect_before_wrap();
-        let input_h = 44.0f32;
-        let welcome_rect = Rect::from_min_max(
+        let header_h = 38.0f32;
+        let header_rect = Rect::from_min_max(
             rect.min,
-            Pos2::new(rect.max.x, (rect.max.y - input_h).max(rect.min.y)),
+            Pos2::new(rect.max.x, (rect.min.y + header_h).min(rect.max.y)),
+        );
+        let input_h = 48.0f32;
+        let welcome_rect = Rect::from_min_max(
+            Pos2::new(rect.min.x, header_rect.max.y),
+            Pos2::new(rect.max.x, (rect.max.y - input_h).max(header_rect.max.y)),
         );
         let input_rect =
             Rect::from_min_max(Pos2::new(rect.min.x, welcome_rect.max.y), rect.max);
+
+        // Inline `[| ]` sidebar toggle at the exact same y-position as the tab bar.
+        ui.painter()
+            .rect_filled(header_rect, 0.0, self.palette.surface_bg());
+        ui.painter().line_segment(
+            [
+                Pos2::new(header_rect.min.x, header_rect.max.y - 0.5),
+                Pos2::new(header_rect.max.x, header_rect.max.y - 0.5),
+            ],
+            Stroke::new(1.0, self.palette.border()),
+        );
+        ui.scope_builder(
+            egui::UiBuilder::new().max_rect(header_rect.shrink2(Vec2::new(8.0, 5.0))),
+            |ui| {
+                ui.horizontal_centered(|ui| {
+                    if sidebar_toggle_button(ui, self.settings.show_sidebar, &self.palette)
+                        .on_hover_text("Toggle Sidebar (Ctrl+B)")
+                        .clicked()
+                    {
+                        self.settings.show_sidebar = !self.settings.show_sidebar;
+                        self.save_settings_if_enabled();
+                    }
+                });
+            },
+        );
 
         ui.painter()
             .rect_filled(welcome_rect, 0.0, self.palette.terminal_bg());
@@ -1082,7 +1110,7 @@ impl WinTinApp {
                 .clicked()
             {
                 let sel = self.sidebar.profile_sel;
-                self.open_profiles_tab(sel);
+                self.open_profiles_modal(sel);
             }
 
             ui.add_space(18.0);
@@ -1092,7 +1120,7 @@ impl WinTinApp {
                 .show(ui, |ui| {
                     let rows = [
                         ("Ctrl+B", "Toggle sidebar"),
-                        ("Ctrl+K", "Open profiles tab"),
+                        ("Ctrl+K", "Open profiles"),
                         ("#ses name host port", "Connect from the input bar"),
                         ("Ctrl+D", "Open inspector"),
                         ("Drag tab", "Stack or 4-way split panes"),
@@ -1116,7 +1144,7 @@ impl WinTinApp {
                 &mut input_state,
                 &self.palette,
                 self.settings.font_size,
-                false,
+                self.sidebar.show_profiles_modal,
             );
             self.input_state = input_state;
             self.handle_input_actions(None, None, input_actions);
@@ -1127,7 +1155,7 @@ impl WinTinApp {
         for act in actions {
             match act {
                 SidebarAction::Launch(spec) => self.launch_spec(spec),
-                SidebarAction::OpenProfilesTab(sel) => self.open_profiles_tab(sel),
+                SidebarAction::OpenProfilesModal(sel) => self.open_profiles_modal(sel),
                 SidebarAction::RunCommand(cmd) => {
                     let active_name = self.focused_session_name();
                     self.engine
@@ -1227,13 +1255,18 @@ impl WinTinApp {
             let title = format!("WinTin26 - {disp_title} ({ses_host}:{ses_port})");
             let vp_id = ViewportId::from_hash_of(("wintin_detached_session", ses_id));
 
-            let builder = ViewportBuilder::default()
+            let mut builder = ViewportBuilder::default()
                 .with_title(title)
+                .with_icon(crate::app_icon())
                 .with_inner_size(Vec2::new(920.0, 640.0))
                 .with_min_inner_size(Vec2::new(480.0, 320.0));
+            if let Some(pos) = self.detached_positions.get(&ses_id) {
+                builder = builder.with_position(*pos);
+            }
 
             let mut should_dock = false;
             let mut should_disconnect = false;
+            let main_rect = self.main_inner_rect;
 
             ctx.show_viewport_immediate(vp_id, builder, |ui, _class| {
                 let vp_ctx = ui.ctx().clone();
@@ -1251,32 +1284,56 @@ impl WinTinApp {
                 }
 
                 let salt = format!("detached_ses_{ses_id}");
+                let is_dragging = self
+                    .detached_drag
+                    .is_some_and(|(drag_id, _)| drag_id == ses_id);
+
+                // Clean draggable tab strip (no Dock / Disconnect buttons): drag tab back into main window to re-dock.
                 egui::Panel::top(format!("{salt}_top"))
-                    .frame(surface_frame(&self.palette, Margin::symmetric(10, 5)))
+                    .exact_size(38.0)
+                    .frame(
+                        egui::Frame::new()
+                            .fill(self.palette.surface_bg())
+                            .stroke(Stroke::new(1.0, self.palette.border()))
+                            .inner_margin(Margin::symmetric(8, 5)),
+                    )
                     .show(ui, |ui| {
                         ui.horizontal_centered(|ui| {
-                            let (r, _) =
-                                ui.allocate_exact_size(Vec2::new(8.0, 8.0), Sense::hover());
-                            ui.painter()
-                                .circle_filled(r.center(), 4.0, self.palette.success());
-                            ui.label(
-                                RichText::new(format!("{disp_title} ({ses_host}:{ses_port})"))
-                                    .strong(),
+                            let pill = draw_tab_pill(
+                                ui,
+                                ("detached_tab", ses_id),
+                                &disp_title,
+                                Some(self.palette.success()),
+                                0,
+                                true,
+                                is_dragging,
+                                &self.palette,
                             );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if ui
-                                        .add(secondary_button("Disconnect", &self.palette))
-                                        .clicked()
-                                    {
-                                        should_disconnect = true;
+                            if pill.close_clicked {
+                                should_disconnect = true;
+                            }
+                            if pill.drag_started || (is_dragging && vp_ctx.input(|i| i.pointer.primary_down())) {
+                                if let (Some(vp_inner), Some(local_p)) = (
+                                    vp_ctx.input(|i| i.viewport().inner_rect),
+                                    vp_ctx.input(|i| i.pointer.latest_pos()),
+                                ) {
+                                    let global_p = Pos2::new(
+                                        vp_inner.min.x + local_p.x,
+                                        vp_inner.min.y + local_p.y,
+                                    );
+                                    self.detached_drag = Some((ses_id, global_p));
+                                    ctx.request_repaint();
+                                }
+                            } else if is_dragging {
+                                // Released: if over main window, re-dock into main window.
+                                if let Some((_, global_p)) = self.detached_drag.take() {
+                                    if let Some(mr) = main_rect {
+                                        if mr.contains(global_p) {
+                                            should_dock = true;
+                                        }
                                     }
-                                    if ui.add(secondary_button("Dock", &self.palette)).clicked() {
-                                        should_dock = true;
-                                    }
-                                },
-                            );
+                                }
+                            }
                         });
                     });
 
@@ -1289,11 +1346,22 @@ impl WinTinApp {
 
             if should_disconnect {
                 self.detached_sessions.remove(&ses_id);
+                self.detached_positions.remove(&ses_id);
                 self.engine
                     .handle_session_closed(&ses_name, Some("Closed by user"));
                 self.process_engine_events();
             } else if should_dock {
-                self.dock_session(ses_id);
+                self.detached_positions.remove(&ses_id);
+                if let Some((leaf_id, zone)) = self.detached_drop_target.take() {
+                    self.detached_sessions.remove(&ses_id);
+                    if let Some(idx) = self.engine.find_session_by_id(ses_id) {
+                        self.engine.active_session = Some(idx);
+                    }
+                    self.dock
+                        .drop_external_tab(TabId::Session(ses_id), leaf_id, zone);
+                } else {
+                    self.dock_session(ses_id);
+                }
             }
         }
     }
@@ -1413,6 +1481,9 @@ impl WinTinApp {
         let cols = (((ui.available_width() - 28.0) / cw).floor() as usize).clamp(40, 240);
         if self.engine.config.wrap_length != cols {
             self.engine.config.set_wrap_length(cols);
+            for ses in &mut self.engine.sessions {
+                ses.telnet.terminal_cols = cols as u16;
+            }
         }
     }
 
@@ -1497,8 +1568,12 @@ impl WinTinApp {
             self.save_settings_if_enabled();
         }
         if open_profiles {
-            let sel = self.sidebar.profile_sel;
-            self.open_profiles_tab(sel);
+            if self.sidebar.show_profiles_modal {
+                self.sidebar.show_profiles_modal = false;
+            } else {
+                let sel = self.sidebar.profile_sel;
+                self.open_profiles_modal(sel);
+            }
         }
         if toggle_inspector {
             if self.settings.show_sidebar && self.sidebar.tab == SidebarTab::Inspector {
@@ -1549,93 +1624,6 @@ impl WinTinApp {
             self.settings.font_size = 15.0;
             self.save_settings_if_enabled();
         }
-    }
-
-    fn show_status_bar(&mut self, ui: &mut Ui) {
-        ui.horizontal_centered(|ui| {
-            let active_ses = self
-                .focused_session_id()
-                .and_then(|id| self.engine.find_session_by_id(id))
-                .map(|idx| &self.engine.sessions[idx]);
-
-            if let Some(ses) = active_ses {
-                let (r, _) = ui.allocate_exact_size(Vec2::new(8.0, 8.0), Sense::hover());
-                ui.painter()
-                    .circle_filled(r.center(), 4.0, self.palette.success());
-                ui.label(
-                    RichText::new(format!("{} ({}:{})", ses.name, ses.host, ses.port))
-                        .small()
-                        .color(self.palette.terminal_fg()),
-                );
-            } else {
-                let (r, _) = ui.allocate_exact_size(Vec2::new(8.0, 8.0), Sense::hover());
-                ui.painter()
-                    .circle_filled(r.center(), 4.0, self.palette.muted_fg());
-                ui.label(RichText::new("Offline").small().color(self.palette.muted_fg()));
-            }
-
-            if self.engine.config.speedwalk {
-                chip(ui, "SW", self.palette.muted_fg(), &self.palette);
-            }
-            if self.engine.config.verbatim {
-                chip(ui, "VERB", self.palette.terminal_fg(), &self.palette);
-            }
-            if self.engine.active_session().is_some_and(|s| s.logfile.is_some()) {
-                chip(ui, "LOG", self.palette.success(), &self.palette);
-            }
-            if self.engine.active_session().is_some_and(|s| s.ignore) {
-                chip(ui, "IGN", self.palette.danger(), &self.palette);
-            }
-            chip(
-                ui,
-                &format!("WRAP {}", self.engine.config.wrap_length),
-                self.palette.muted_fg(),
-                &self.palette,
-            );
-
-            if let Some((toast, _)) = &self.status_toast {
-                ui.separator();
-                ui.label(RichText::new(toast).small().color(self.palette.terminal_fg()));
-            }
-
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let line_count = self
-                    .focused_session_id()
-                    .and_then(|id| self.engine.find_session_by_id(id))
-                    .map(|idx| self.engine.sessions[idx].buffer.len())
-                    .unwrap_or(0);
-                if line_count > 0 {
-                    ui.label(
-                        RichText::new(format!("{line_count} lines"))
-                            .small()
-                            .color(self.palette.muted_fg()),
-                    );
-                }
-
-                if self.engine.active_session().is_some_and(|s| s.tickstatus) {
-                    ui.separator();
-                    let secs = self.engine.sec_to_tick;
-                    let col = if secs <= 3 {
-                        self.palette.warning()
-                    } else {
-                        self.palette.muted_fg()
-                    };
-                    chip(ui, &format!("TICK {secs:02}s"), col, &self.palette);
-                }
-
-                for idx in [1usize, 0usize] {
-                    if !self.engine.panels[idx].is_empty() {
-                        ui.separator();
-                        chip(
-                            ui,
-                            &self.engine.panels[idx],
-                            self.palette.terminal_fg(),
-                            &self.palette,
-                        );
-                    }
-                }
-            });
-        });
     }
 
     fn save_settings_if_enabled(&self) {
@@ -1747,7 +1735,13 @@ fn tail_plain_transcript(buf: &ScreenBuffer, max_lines: usize) -> String {
 }
 
 fn apply_settings_to_engine(settings: &AppSettings, engine: &mut WinTinEngine) {
-    engine.config.set_wrap_length(settings.wrap_length);
+    if settings.auto_wrap_viewport {
+        if engine.config.wrap_length < 120 {
+            engine.config.set_wrap_length(settings.wrap_length.max(120));
+        }
+    } else {
+        engine.config.set_wrap_length(settings.wrap_length);
+    }
     engine.config.msp_active = settings.msp_active;
     engine.config.msp_require_newline = settings.msp_require_newline;
     engine.config.msp_echo = settings.msp_echo;

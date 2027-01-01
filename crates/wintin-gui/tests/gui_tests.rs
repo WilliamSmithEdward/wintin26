@@ -149,7 +149,7 @@ fn gui_password_masking_and_bpp_smart_client_rendering() {
 }
 
 #[test]
-fn gui_dock_five_way_splitting_stacking_and_profiles_tab() {
+fn gui_dock_five_way_splitting_stacking_and_profiles_modal() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
     let local_port = listener.local_addr().unwrap().port();
     let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
@@ -210,10 +210,15 @@ fn gui_dock_five_way_splitting_stacking_and_profiles_tab() {
     assert!(harness.query_by_label("Session status (Payne)").is_some());
     assert!(harness.query_by_label("Session status (Lucia)").is_some());
 
-    // Open Profiles as a tab via Ctrl+K.
+    // Open Profiles modal via Ctrl+K, then close via Escape.
     harness.key_press_modifiers(Modifiers::COMMAND, Key::K);
     harness.run_steps(2);
-    assert!(harness.state().dock.contains(&TabId::Profiles));
+    assert!(harness.state().sidebar.show_profiles_modal);
+    assert!(harness.query_by_label("Close").is_some());
+
+    harness.key_press(Key::Escape);
+    harness.run_steps(2);
+    assert!(!harness.state().sidebar.show_profiles_modal);
 
     // Stack Lucia back with Payne via Center drop!
     let lucia_leaf = harness.state().dock.focused_leaf;
@@ -245,7 +250,7 @@ fn gui_uia_automation_submission_profile_inheritance_and_session_isolation() {
     };
     let spec = mud.resolve_launch(&global, Some(0), true);
     assert_eq!(spec.session_name, "Lucia");
-    assert_eq!(spec.display_title, "Arctic -> Lucia");
+    assert_eq!(spec.display_title, "Arctic > Lucia");
     assert_eq!(spec.script_files, vec!["arctic_base.tin", "lucia.tin"]);
     assert_eq!(spec.inline_commands.len(), 11);
     assert!(spec.detached_window);
@@ -418,12 +423,17 @@ fn dry_and_uia_architecture_invariants() {
 
     // Vertical split (Bottom) inside right pane
     let right_leaf = dock.focused_leaf;
-    dock.open_or_focus(TabId::Profiles);
-    dock.drop_tab(right_leaf, TabId::Profiles, right_leaf, DropZone::Bottom);
+    dock.open_or_focus(TabId::ChildWindow(1));
+    dock.drop_tab(
+        right_leaf,
+        TabId::ChildWindow(1),
+        right_leaf,
+        DropZone::Bottom,
+    );
     assert_eq!(dock.all_tabs().len(), 3);
 
     // Removing tabs collapses splits cleanly back down to a single Leaf
-    dock.remove_tab(&TabId::Profiles);
+    dock.remove_tab(&TabId::ChildWindow(1));
     dock.remove_tab(&TabId::Session(2));
     assert!(matches!(dock.root, DockNode::Leaf { .. }));
     assert_eq!(dock.all_tabs(), vec![TabId::Session(1)]);
@@ -499,7 +509,7 @@ fn gui_render_visual_verification_pngs() {
             .unwrap();
     }
 
-    // 3. Profiles editor as a regular tab + Settings in Sidebar
+    // 3. Profiles editor as a centered modal + Settings in Sidebar
     {
         let mut app = WinTinApp::new_headless();
         app.settings.profiles.push(MudProfile {
@@ -518,7 +528,7 @@ fn gui_render_visual_verification_pngs() {
                 },
             }],
         });
-        app.open_profiles_tab(ProfileSelection::Character(1, 0));
+        app.open_profiles_modal(ProfileSelection::Character(1, 0));
         app.settings.show_sidebar = true;
         app.sidebar.tab = SidebarTab::Settings;
 
@@ -530,7 +540,7 @@ fn gui_render_visual_verification_pngs() {
         harness
             .render()
             .unwrap()
-            .save(out_dir.join("02_profiles_tab_and_settings_sidebar.png"))
+            .save(out_dir.join("02_profiles_modal_and_settings_sidebar.png"))
             .unwrap();
     }
 }
