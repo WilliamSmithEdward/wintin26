@@ -710,7 +710,7 @@ fn paint_terminal_line(
         line.plain.chars().count() > max_cols
     };
     let trunc_cols = if overflowed {
-        Some(max_cols.saturating_sub(4))
+        Some(max_cols.saturating_sub(3))
     } else {
         None
     };
@@ -718,7 +718,7 @@ fn paint_terminal_line(
         .map(|c| text_origin.x + c as f32 * char_width)
         .unwrap_or(row_rect.max.x);
 
-    // 1. ANSI span background fills (clamped before the `...` overflow pill).
+    // 1. ANSI span background fills (clamped before the inline `...` overflow marker).
     if !raw_ansi_mode {
         let mut col_offset = 0usize;
         for span in &line.spans {
@@ -843,34 +843,6 @@ fn paint_terminal_line(
         galley,
         palette.terminal_fg(),
     );
-
-    if overflowed {
-        // Visually distinct `...` pill badge at the right edge (clearly UI chrome,
-        // distinct from MUD game text; full line remains intact for copy & UIA).
-        let badge_w = (char_width * 3.0 + 8.0).round();
-        let badge_h = (row_height - 4.0).max(12.0).round();
-        let badge_rect = Rect::from_min_size(
-            Pos2::new(
-                (row_rect.max.x - badge_w - 8.0).round(),
-                (row_rect.center().y - badge_h * 0.5).round(),
-            ),
-            Vec2::new(badge_w, badge_h),
-        );
-        painter.rect_filled(badge_rect, CornerRadius::same(3), palette.elevated_bg());
-        painter.rect_stroke(
-            badge_rect,
-            CornerRadius::same(3),
-            Stroke::new(1.0, palette.border()),
-            egui::StrokeKind::Inside,
-        );
-        painter.text(
-            badge_rect.center(),
-            Align2::CENTER_CENTER,
-            "...",
-            FontId::proportional((mono_font.size - 2.0).clamp(10.0, 14.0)),
-            palette.muted_fg(),
-        );
-    }
 }
 
 fn build_line_galley(
@@ -934,6 +906,18 @@ fn build_line_galley(
                 remaining = 0;
             }
         }
+    }
+
+    if trunc_cols.is_some() {
+        job.append(
+            "...",
+            0.0,
+            TextFormat {
+                font_id: mono_font.clone(),
+                color: palette.overflow_ellipsis_fg(),
+                ..Default::default()
+            },
+        );
     }
 
     ui.fonts_mut(|f| f.layout_job(job))

@@ -146,6 +146,11 @@ impl ThemePalette {
         Self::rgb(self.muted_fg)
     }
 
+    /// Subtle darker grey for inline `...` overflow markers at the end of truncated terminal lines.
+    pub fn overflow_ellipsis_fg(&self) -> Color32 {
+        Self::rgb(self.ansi_bright[0])
+    }
+
     pub fn accent(&self) -> Color32 {
         Self::rgb(self.accent)
     }
