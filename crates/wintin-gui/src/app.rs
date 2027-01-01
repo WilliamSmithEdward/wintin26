@@ -1,6 +1,6 @@
-//! Main `WinTinApp` shell uniting `WinTinEngine`, live TCP sessions, menus,
-//! multi-session / child-window tab bar, virtualized terminal viewport,
-//! persistent command bar, collapsible Inspector drawer, modals, and status bar.
+//! Main `WinTinApp` shell uniting `WinTinEngine`, live TCP sessions, slim
+//! charcoal chrome, multi-tab and detachable multi-window sessions, bottom-anchored
+//! virtualized terminal viewports, per-session UIA automation nodes, and modals.
 
 use crate::demo_mud::spawn_demo_mud_server;
 use crate::dialogs::{show_active_modal, ActiveModal, DialogAction, ModalState, SettingsTab};
@@ -8,18 +8,22 @@ use crate::fonts::configure_fonts;
 use crate::input_bar::{show_input_bar, InputBarAction, InputBarState};
 use crate::panels::{show_inspector_drawer, InspectorAction, InspectorState, InspectorTab};
 use crate::sound::SoundPlayer;
-use crate::storage::AppSettings;
+use crate::storage::{AppSettings, LaunchSpec};
 use crate::terminal_view::{show_terminal_viewport, TerminalAction, TerminalViewState};
-use crate::theme::{ThemePalette, ThemePreset};
+use crate::theme::{apply_style, chip, secondary_button, surface_frame, ThemePalette};
 use egui::{
-    Color32, Context, CornerRadius, Key, Margin, Modifiers, RichText, Stroke, Ui, Vec2,
+    Color32, Context, CornerRadius, Id, Key, Margin, Modifiers, RichText, Sense, Stroke, Ui, Vec2,
+    ViewportBuilder, ViewportId,
 };
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use wintin_core::msp::{resolve_safe_sound_path, MspAction};
 use wintin_core::telnet::{net_channel, NetMessage, TcpTransport};
-use wintin_core::{EngineEvent, WinTinEngine, WIN_DEBUG, WIN_INPUT, WIN_MAIN};
+use wintin_core::{EngineEvent, ScreenBuffer, WinTinEngine, WIN_DEBUG, WIN_INPUT, WIN_MAIN};
+
+/// Maximum plain-text lines exposed via each session's UIA `Terminal output` node.
+const UIA_TRANSCRIPT_TAIL_LINES: usize = 80;
 
 /// Top-level WinTin26 GUI application.
 pub struct WinTinApp {
@@ -30,6 +34,11 @@ pub struct WinTinApp {
 
     pub active_window_tab: usize,
     pub terminal_states: Vec<TerminalViewState>,
+    pub session_terminal_states: HashMap<u64, TerminalViewState>,
+    pub session_input_states: HashMap<u64, InputBarState>,
+    pub session_titles: HashMap<u64, String>,
+    pub detached_sessions: BTreeSet<u64>,
+
     pub input_state: InputBarState,
     pub inspector_state: InspectorState,
     pub modal_state: ModalState,
@@ -40,10 +49,9 @@ pub struct WinTinApp {
 
     status_toast: Option<(String, Instant)>,
     last_visible_rows: usize,
-    last_visuals_applied: Option<ThemePalette>,
+    last_style_key: Option<(ThemePalette, u32, u32)>,
     fonts_initialized: bool,
 
-    // Live TCP session sockets & inbound event channel
     transports: HashMap<String, TcpTransport>,
     net_tx: Sender<NetMessage>,
     net_rx: Receiver<NetMessage>,
@@ -113,6 +121,10 @@ impl WinTinApp {
             sound: SoundPlayer::default(),
             active_window_tab: WIN_MAIN,
             terminal_states: vec![TerminalViewState::default(); num_wins],
+            session_terminal_states: HashMap::new(),
+            session_input_states: HashMap::new(),
+            session_titles: HashMap::new(),
+            detached_sessions: BTreeSet::new(),
             input_state: InputBarState::default(),
             inspector_state: InspectorState::default(),
             modal_state,
@@ -121,7 +133,7 @@ impl WinTinApp {
             quit_requested: false,
             status_toast: None,
             last_visible_rows: 30,
-            last_visuals_applied: None,
+            last_style_key: None,
             fonts_initialized: false,
             transports: HashMap::new(),
             net_tx,
@@ -130,15 +142,24 @@ impl WinTinApp {
         }
     }
 
-    /// Apply current fonts & theme visuals if not yet applied or changed.
     fn sync_visuals(&mut self, ctx: &Context) {
         if !self.fonts_initialized {
             configure_fonts(ctx, &self.settings.font_family);
             self.fonts_initialized = true;
         }
-        if self.last_visuals_applied.as_ref() != Some(&self.palette) {
-            ctx.set_visuals(self.palette.to_egui_visuals());
-            self.last_visuals_applied = Some(self.palette.clone());
+        let key = (
+            self.palette.clone(),
+            self.settings.ui_scale.to_bits(),
+            self.settings.font_size.to_bits(),
+        );
+        if self.last_style_key.as_ref() != Some(&key) {
+            apply_style(
+                ctx,
+                &self.palette,
+                self.settings.ui_scale,
+                self.settings.font_size,
+            );
+            self.last_style_key = Some(key);
         }
     }
 
@@ -152,7 +173,7 @@ impl WinTinApp {
         for msg in incoming {
             match msg {
                 NetMessage::Connected { session_name } => {
-                    self.set_toast(format!("Connected to session '{session_name}'"));
+                    self.set_toast(format!("Connected: {session_name}"));
                 }
                 NetMessage::Data {
                     session_name,
@@ -184,6 +205,15 @@ impl WinTinApp {
             self.engine.tick_now();
             self.process_engine_events();
         }
+
+        // Prune detached/per-session UI state for closed sessions.
+        let live_ids: BTreeSet<u64> = self.engine.sessions.iter().map(|s| s.id).collect();
+        self.detached_sessions.retain(|id| live_ids.contains(id));
+        self.session_terminal_states
+            .retain(|id, _| live_ids.contains(id));
+        self.session_input_states
+            .retain(|id, _| live_ids.contains(id));
+        self.session_titles.retain(|id, _| live_ids.contains(id));
     }
 
     /// Fulfill all side-effect events emitted by `WinTinEngine`.
@@ -211,7 +241,7 @@ impl WinTinApp {
                     ) {
                         Ok(transport) => {
                             self.transports.insert(session_name.clone(), transport);
-                            self.set_toast(format!("Connected to {host}:{port}"));
+                            self.set_toast(format!("Connected: {host}:{port}"));
                         }
                         Err(err) => {
                             self.engine.handle_session_closed(
@@ -245,9 +275,7 @@ impl WinTinApp {
                         t.close();
                     }
                 }
-                EngineEvent::Bell => {
-                    self.sound.play_bell();
-                }
+                EngineEvent::Bell => self.sound.play_bell(),
                 EngineEvent::PlaySound(req) | EngineEvent::PlayMusic(req) => {
                     if let Some(safe) = resolve_safe_sound_path(&self.settings.msp_dir, &req) {
                         self.sound.play_wav_file(&safe);
@@ -258,25 +286,19 @@ impl WinTinApp {
                     MspAction::Stop { .. } => self.sound.stop_all(),
                     MspAction::MissingFile { requested, .. } => {
                         if self.settings.msp_echo {
-                            self.engine.tintin_debug(
-                                &format!("#MSP sound file not found safely in sound dir: {requested}"),
-                                None,
-                            );
+                            self.engine
+                                .tintin_debug(&format!("#MSP file not found: {requested}"), None);
                         }
                     }
                     MspAction::DebugEcho(_) => {}
                 },
                 EngineEvent::PanelText { .. } => {}
                 EngineEvent::SplitModeChanged(on) => {
-                    self.set_toast(if on {
-                        "Split input view enabled"
-                    } else {
-                        "Split input view disabled"
-                    });
+                    self.set_toast(if on { "Split on" } else { "Split off" });
                 }
                 EngineEvent::WindowOpened { id, title } => {
                     if id != WIN_MAIN && id != WIN_INPUT && id != WIN_DEBUG {
-                        self.set_toast(format!("Window {id} opened: {title}"));
+                        self.set_toast(format!("Window {id}: {title}"));
                     }
                 }
                 EngineEvent::QuitRequested => {
@@ -294,26 +316,99 @@ impl WinTinApp {
         self.status_toast = Some((msg.into(), Instant::now()));
     }
 
+    /// Launch a resolved MUD / Character profile (applying base + override scripts/commands).
+    pub fn launch_spec(&mut self, spec: LaunchSpec) {
+        let unique_name = self.unique_session_name(&spec.session_name);
+        let prev_active = self.engine.active_session;
+
+        match self
+            .engine
+            .create_session(&unique_name, &spec.host, spec.port)
+        {
+            Ok(new_idx) => {
+                let ses_id = self.engine.sessions[new_idx].id;
+                if !spec.display_title.trim().is_empty() {
+                    self.session_titles
+                        .insert(ses_id, spec.display_title.clone());
+                }
+                self.engine.sessions[new_idx]
+                    .buffer
+                    .set_max_lines(self.settings.max_scrollback_lines);
+                self.process_engine_events();
+
+                // Execute inherited base script + character override script, then inline commands.
+                for script in &spec.script_files {
+                    self.engine.submit_input_for_session(
+                        Some(&unique_name),
+                        &format!("#read {{{script}}}"),
+                    );
+                    self.process_engine_events();
+                }
+                for cmd in &spec.inline_commands {
+                    self.engine
+                        .submit_input_for_session(Some(&unique_name), cmd);
+                    self.process_engine_events();
+                }
+
+                if spec.detached_window {
+                    self.detached_sessions.insert(ses_id);
+                    // Preserve the user's previous active tab in the main window when spawning a detached window.
+                    if let Some(prev) = prev_active.filter(|&i| i < self.engine.sessions.len()) {
+                        self.engine.active_session = Some(prev);
+                    }
+                } else {
+                    self.active_window_tab = WIN_MAIN;
+                    self.active_input_state_mut().request_focus = true;
+                }
+            }
+            Err(err) => {
+                self.engine.tintin_puts(&err, None);
+            }
+        }
+    }
+
     pub fn launch_demo_mud(&mut self) {
         match spawn_demo_mud_server() {
             Ok(port) => {
-                let name = if self.engine.find_session_index("demo").is_none() {
-                    "demo".to_string()
-                } else {
-                    let n = self.modal_state.next_session_num;
-                    self.modal_state.next_session_num += 1;
-                    format!("demo{n}")
-                };
-                if let Err(err) = self.engine.create_session(&name, "127.0.0.1", port) {
-                    self.engine.tintin_puts(&err, None);
-                }
-                self.active_window_tab = WIN_MAIN;
-                self.process_engine_events();
+                let mut spec = self.settings.quick_launch(
+                    "demo".to_string(),
+                    "127.0.0.1".to_string(),
+                    port,
+                    false,
+                );
+                spec.display_title = "Demo MUD".to_string();
+                self.launch_spec(spec);
             }
             Err(err) => {
                 self.engine
                     .tintin_puts(&format!("#Failed to start demo MUD: {err}"), None);
             }
+        }
+    }
+
+    /// Detach a session by ID into its own independent OS window.
+    pub fn detach_session(&mut self, ses_id: u64) {
+        self.detached_sessions.insert(ses_id);
+        // Switch main window active session to another docked session if one exists.
+        if self.engine.active_session().is_some_and(|s| s.id == ses_id) {
+            if let Some((idx, _)) = self
+                .engine
+                .sessions
+                .iter()
+                .enumerate()
+                .find(|(_, s)| !self.detached_sessions.contains(&s.id))
+            {
+                self.engine.active_session = Some(idx);
+            }
+        }
+    }
+
+    /// Dock a detached session back into the main window's tab bar.
+    pub fn dock_session(&mut self, ses_id: u64) {
+        self.detached_sessions.remove(&ses_id);
+        if let Some(idx) = self.engine.find_session_by_id(ses_id) {
+            self.engine.active_session = Some(idx);
+            self.active_window_tab = WIN_MAIN;
         }
     }
 
@@ -325,107 +420,90 @@ impl WinTinApp {
         self.poll_background();
         self.handle_global_shortcuts(&ctx);
 
-        // Expire status toasts cleanly after 4 seconds.
         if let Some((_, ts)) = &self.status_toast {
             if ts.elapsed() > Duration::from_secs(4) {
                 self.status_toast = None;
             }
         }
 
-        // 1. Top Panel: Menu Bar + Session/Window Tab Strip
+        // 1. Top Panel: Slim Menu Bar + Session/Window Tab Strip
         egui::Panel::top("wintin_top_bar")
-            .frame(
-                egui::Frame::new()
-                    .fill(self.palette.surface_bg())
-                    .stroke(Stroke::new(1.0, self.palette.border()))
-                    .inner_margin(Margin::symmetric(8, 4)),
-            )
+            .frame(surface_frame(&self.palette, Margin::symmetric(10, 5)))
             .show(ui, |ui| {
                 self.show_menu_bar(ui);
-                ui.add_space(3.0);
+                ui.add_space(4.0);
                 self.show_tab_strip(ui);
             });
 
-        // 2. Bottom Panel (very bottom): Status Bar
+        // 2. Bottom Panel: Status Bar
         egui::Panel::bottom("wintin_status_bar")
             .frame(
                 egui::Frame::new()
                     .fill(self.palette.panel_bg())
                     .stroke(Stroke::new(1.0, self.palette.border()))
-                    .inner_margin(Margin::symmetric(10, 4)),
+                    .inner_margin(Margin::symmetric(10, 5)),
             )
             .show(ui, |ui| {
                 self.show_status_bar(ui);
             });
 
-        // 3. Bottom Panel (above status bar): Persistent Command Input Bar
+        // 3. Bottom Panel (above status bar): Command Input Bar scoped to active docked session
         let modal_open = self.modal_state.active.is_some();
+        let active_docked_idx = self.active_docked_session_index();
+        let active_ses_id = active_docked_idx.map(|i| self.engine.sessions[i].id);
+        let active_ses_name = active_docked_idx.map(|i| self.engine.sessions[i].name.clone());
+
         egui::Panel::bottom("wintin_input_bar")
             .frame(egui::Frame::NONE)
             .show(ui, |ui| {
+                let mut input_state = match active_ses_id {
+                    Some(id) => self.session_input_states.remove(&id).unwrap_or_default(),
+                    None => std::mem::take(&mut self.input_state),
+                };
+
                 let input_actions = show_input_bar(
                     ui,
                     &self.engine,
-                    &mut self.input_state,
+                    active_docked_idx,
+                    "main_window",
+                    &mut input_state,
                     &self.palette,
                     self.settings.font_size,
                     modal_open,
                 );
-                for act in input_actions {
-                    match act {
-                        InputBarAction::SubmitLines(lines) => {
-                            for line in lines {
-                                self.engine.submit_input(&line);
-                                self.process_engine_events();
-                            }
-                            if let Some(st) = self.terminal_states.get_mut(self.active_window_tab) {
-                                st.jump_to_bottom();
-                            }
-                        }
-                        InputBarAction::TriggerMacro(vk) => {
-                            self.engine.trigger_key_macro(&vk);
-                            self.process_engine_events();
-                        }
-                        InputBarAction::PageScrollUp => {
-                            let total = self.engine.windows[self.active_window_tab].buffer.len();
-                            self.terminal_states[self.active_window_tab].page_scroll(
-                                true,
-                                self.last_visible_rows,
-                                total,
-                            );
-                        }
-                        InputBarAction::PageScrollDown => {
-                            let total = self.engine.windows[self.active_window_tab].buffer.len();
-                            self.terminal_states[self.active_window_tab].page_scroll(
-                                false,
-                                self.last_visible_rows,
-                                total,
-                            );
-                        }
+
+                match active_ses_id {
+                    Some(id) => {
+                        self.session_input_states.insert(id, input_state);
+                    }
+                    None => {
+                        self.input_state = input_state;
                     }
                 }
+
+                self.handle_input_actions(active_ses_name.as_deref(), active_ses_id, input_actions);
             });
 
-        // Optional Split Input Log strip when `#split` is active!
+        // Optional Split Input Log strip when `#split` is active
         if self.engine.splitting {
             egui::Panel::bottom("wintin_split_input_log")
                 .resizable(true)
-                .default_size(78.0)
+                .default_size(80.0)
                 .min_size(48.0)
                 .max_size(200.0)
                 .frame(
                     egui::Frame::new()
                         .fill(self.palette.terminal_bg())
-                        .stroke(Stroke::new(1.0, self.palette.accent().gamma_multiply(0.5)))
+                        .stroke(Stroke::new(1.0, self.palette.border()))
                         .inner_margin(Margin::symmetric(10, 4)),
                 )
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new("SPLIT INPUT WINDOW")
-                                .size(10.5)
+                            RichText::new("Split Input")
+                                .small()
                                 .strong()
-                                .color(self.palette.accent()),
+                                .color(self.palette.muted_fg()),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.small_button("Unsplit").clicked() {
@@ -443,7 +521,6 @@ impl WinTinApp {
                                     ui.label(
                                         RichText::new(&line.plain)
                                             .monospace()
-                                            .size((self.settings.font_size - 1.5).max(11.0))
                                             .color(self.palette.terminal_fg()),
                                     );
                                 }
@@ -476,97 +553,81 @@ impl WinTinApp {
                     for act in inspector_actions {
                         match act {
                             InspectorAction::RunCommand(cmd) => {
-                                self.engine.submit_input(&cmd);
+                                self.engine
+                                    .submit_input_for_session(active_ses_name.as_deref(), &cmd);
                                 self.process_engine_events();
                             }
                             InspectorAction::CloseDrawer => {
                                 self.settings.show_inspector = false;
                                 self.save_settings_if_enabled();
-                                self.input_state.request_focus = true;
+                                self.active_input_state_mut().request_focus = true;
                             }
                         }
                     }
                 });
         }
 
-        // 5. Central Panel: High-Performance Virtualized Terminal Viewport
+        // 5. Central Panel: Bottom-Anchored Virtualized Terminal Viewport + UIA Telemetry Nodes
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ui, |ui| {
-                // Auto-fit wrap column to viewport width if enabled in Settings.
-                if self.settings.auto_wrap_viewport {
-                    let mono = egui::FontId::monospace(self.settings.font_size);
-                    let cw = ui.fonts_mut(|f| f.glyph_width(&mono, 'W').max(7.0));
-                    let cols = (((ui.available_width() - 28.0) / cw).floor() as usize).clamp(40, 240);
-                    if self.engine.config.wrap_length != cols {
-                        self.engine.config.set_wrap_length(cols);
-                    }
-                }
+                self.auto_fit_wrap_width(ui);
 
                 let win_id = self.active_window_tab.min(self.engine.windows.len() - 1);
-                let (term_actions, visible_rows) = show_terminal_viewport(
-                    ui,
-                    &format!("term_win_{win_id}"),
-                    &self.engine.windows[win_id].buffer,
-                    &mut self.terminal_states[win_id],
-                    &self.palette,
-                    self.settings.font_size,
-                    self.settings.line_height_mult,
-                    self.settings.raw_ansi_mode,
-                );
-                self.last_visible_rows = visible_rows;
+                let showing_session = win_id == WIN_MAIN && active_docked_idx.is_some();
 
-                for act in term_actions {
-                    match act {
-                        TerminalAction::CopyText(txt) => {
-                            ctx.copy_text(txt);
-                            self.set_toast("Selection copied to clipboard");
-                        }
-                        TerminalAction::SaveSelectionToFile(txt) => {
-                            if let Some(path) = rfd::FileDialog::new()
-                                .add_filter("Text files", &["txt", "log"])
-                                .set_file_name("selection.txt")
-                                .save_file()
-                            {
-                                if std::fs::write(&path, txt).is_ok() {
-                                    self.set_toast(format!("Saved selection to {}", path.display()));
-                                }
-                            }
-                        }
-                        TerminalAction::ClearBuffer => {
-                            self.engine.windows[win_id].buffer.clear();
-                            self.set_toast("Output buffer cleared");
-                        }
-                        TerminalAction::FocusInput => {
-                            if !modal_open {
-                                self.input_state.request_focus = true;
-                            }
-                        }
-                        TerminalAction::OpenUrl(url) => {
-                            ctx.copy_text(url.clone());
-                            self.set_toast(format!("Copied URL: {url}"));
-                        }
-                    }
-                }
+                let (term_actions, visible_rows) = if let (true, Some(ses_idx), Some(ses_id)) =
+                    (showing_session, active_docked_idx, active_ses_id)
+                {
+                    let mut view_state = self
+                        .session_terminal_states
+                        .remove(&ses_id)
+                        .unwrap_or_default();
+                    let salt = format!("term_ses_{ses_id}");
+                    let res = show_terminal_viewport(
+                        ui,
+                        &salt,
+                        &self.engine.sessions[ses_idx].buffer,
+                        &mut view_state,
+                        &self.palette,
+                        self.settings.font_size,
+                        self.settings.line_height_mult,
+                        self.settings.raw_ansi_mode,
+                    );
+                    self.session_terminal_states.insert(ses_id, view_state);
+                    expose_session_uia_nodes(ui, &self.engine, ses_idx, &salt);
+                    res
+                } else {
+                    let salt = format!("term_win_{win_id}");
+                    let res = show_terminal_viewport(
+                        ui,
+                        &salt,
+                        &self.engine.windows[win_id].buffer,
+                        &mut self.terminal_states[win_id],
+                        &self.palette,
+                        self.settings.font_size,
+                        self.settings.line_height_mult,
+                        self.settings.raw_ansi_mode,
+                    );
+                    expose_console_uia_node(ui, &self.engine.windows[win_id].buffer, &salt);
+                    res
+                };
+
+                self.last_visible_rows = visible_rows;
+                self.handle_terminal_actions(&ctx, active_docked_idx, win_id, modal_open, term_actions);
             });
 
-        // 6. Active Modal Dialog (if any)
+        // 6. Active Modal Dialog
         let dialog_actions =
             show_active_modal(&ctx, &mut self.modal_state, &mut self.settings, &self.palette);
         for act in dialog_actions {
             match act {
-                DialogAction::Connect { name, host, port } => {
-                    let unique_name = self.unique_session_name(&name);
-                    if let Err(err) = self.engine.create_session(&unique_name, &host, port) {
-                        self.engine.tintin_puts(&err, None);
-                    }
-                    self.active_window_tab = WIN_MAIN;
-                    self.process_engine_events();
-                    self.input_state.request_focus = true;
+                DialogAction::Launch(spec) => {
+                    self.launch_spec(spec);
                 }
                 DialogAction::LaunchDemoMud => {
                     self.launch_demo_mud();
-                    self.input_state.request_focus = true;
+                    self.active_input_state_mut().request_focus = true;
                 }
                 DialogAction::SettingsChanged { reload_fonts } => {
                     self.palette = self.settings.effective_palette();
@@ -578,7 +639,7 @@ impl WinTinApp {
                 }
                 DialogAction::TestBell => {
                     self.sound.play_bell();
-                    self.set_toast("Played bell");
+                    self.set_toast("Bell");
                 }
                 DialogAction::BrowseMspDir => {
                     if let Some(dir) = rfd::FileDialog::new().pick_folder() {
@@ -589,6 +650,332 @@ impl WinTinApp {
                 }
             }
         }
+
+        // 7. Detached Multi-Window Sessions (independent native OS windows for UIA / dual-boxing)
+        self.render_detached_windows(&ctx);
+    }
+
+    fn render_detached_windows(&mut self, ctx: &Context) {
+        let detached_ids: Vec<u64> = self.detached_sessions.iter().copied().collect();
+        for ses_id in detached_ids {
+            let Some(ses_idx) = self.engine.find_session_by_id(ses_id) else {
+                continue;
+            };
+            let ses_name = self.engine.sessions[ses_idx].name.clone();
+            let ses_host = self.engine.sessions[ses_idx].host.clone();
+            let ses_port = self.engine.sessions[ses_idx].port;
+            let disp_title = self
+                .session_titles
+                .get(&ses_id)
+                .cloned()
+                .unwrap_or_else(|| ses_name.clone());
+            let title = format!("WinTin26 - {disp_title} ({ses_host}:{ses_port})");
+            let vp_id = ViewportId::from_hash_of(("wintin_detached_session", ses_id));
+
+            let builder = ViewportBuilder::default()
+                .with_title(title)
+                .with_inner_size(Vec2::new(920.0, 640.0))
+                .with_min_inner_size(Vec2::new(480.0, 320.0));
+
+            let mut should_dock = false;
+            let mut should_disconnect = false;
+
+            ctx.show_viewport_immediate(vp_id, builder, |ui, _class| {
+                let vp_ctx = ui.ctx().clone();
+                if vp_ctx.input(|i| i.viewport().close_requested()) {
+                    should_dock = true;
+                }
+
+                // Clear unread counter while visible in its own window.
+                if let Some(idx) = self.engine.find_session_by_id(ses_id) {
+                    self.engine.sessions[idx].unread_lines = 0;
+                }
+
+                // Handle Ctrl+F inside the detached window.
+                if vp_ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::F)) {
+                    self.session_terminal_states
+                        .entry(ses_id)
+                        .or_default()
+                        .open_search();
+                }
+
+                let salt = format!("detached_ses_{ses_id}");
+
+                // Slim top bar inside detached window
+                egui::Panel::top(format!("{salt}_top"))
+                    .frame(surface_frame(&self.palette, Margin::symmetric(10, 5)))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let (r, _) =
+                                ui.allocate_exact_size(Vec2::new(8.0, 8.0), Sense::hover());
+                            ui.painter()
+                                .circle_filled(r.center(), 4.0, self.palette.success());
+                            ui.label(
+                                RichText::new(format!("{disp_title} ({ses_host}:{ses_port})"))
+                                    .strong(),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .add(secondary_button("Disconnect", &self.palette))
+                                        .clicked()
+                                    {
+                                        should_disconnect = true;
+                                    }
+                                    if ui.add(secondary_button("Dock", &self.palette)).clicked() {
+                                        should_dock = true;
+                                    }
+                                },
+                            );
+                        });
+                    });
+
+                // Dedicated per-session command input bar (isolated UIA target!)
+                egui::Panel::bottom(format!("{salt}_input"))
+                    .frame(egui::Frame::NONE)
+                    .show(ui, |ui| {
+                        let cur_idx = self.engine.find_session_by_id(ses_id);
+                        let mut input_state = self
+                            .session_input_states
+                            .remove(&ses_id)
+                            .unwrap_or_default();
+                        let input_actions = show_input_bar(
+                            ui,
+                            &self.engine,
+                            cur_idx,
+                            &salt,
+                            &mut input_state,
+                            &self.palette,
+                            self.settings.font_size,
+                            false,
+                        );
+                        self.session_input_states.insert(ses_id, input_state);
+                        self.handle_input_actions(Some(&ses_name), Some(ses_id), input_actions);
+                    });
+
+                // Dedicated terminal viewport + UIA telemetry nodes
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ui, |ui| {
+                        if let Some(cur_idx) = self.engine.find_session_by_id(ses_id) {
+                            let mut view_state = self
+                                .session_terminal_states
+                                .remove(&ses_id)
+                                .unwrap_or_default();
+                            let (term_actions, _) = show_terminal_viewport(
+                                ui,
+                                &salt,
+                                &self.engine.sessions[cur_idx].buffer,
+                                &mut view_state,
+                                &self.palette,
+                                self.settings.font_size,
+                                self.settings.line_height_mult,
+                                self.settings.raw_ansi_mode,
+                            );
+                            self.session_terminal_states.insert(ses_id, view_state);
+                            expose_session_uia_nodes(ui, &self.engine, cur_idx, &salt);
+                            self.handle_terminal_actions(
+                                &vp_ctx,
+                                Some(cur_idx),
+                                WIN_MAIN,
+                                false,
+                                term_actions,
+                            );
+                        }
+                    });
+            });
+
+            if should_disconnect {
+                self.detached_sessions.remove(&ses_id);
+                self.engine
+                    .handle_session_closed(&ses_name, Some("Closed by user"));
+                self.process_engine_events();
+            } else if should_dock {
+                self.dock_session(ses_id);
+            }
+        }
+    }
+
+    fn handle_input_actions(
+        &mut self,
+        target_session: Option<&str>,
+        target_ses_id: Option<u64>,
+        actions: Vec<InputBarAction>,
+    ) {
+        for act in actions {
+            match act {
+                InputBarAction::SubmitLines(lines) => {
+                    for line in lines {
+                        self.engine
+                            .submit_input_for_session(target_session, &line);
+                        self.process_engine_events();
+                    }
+                    if let Some(id) = target_ses_id {
+                        self.session_terminal_states
+                            .entry(id)
+                            .or_default()
+                            .jump_to_bottom();
+                    } else if let Some(st) = self.terminal_states.get_mut(self.active_window_tab) {
+                        st.jump_to_bottom();
+                    }
+                }
+                InputBarAction::TriggerMacro(vk) => {
+                    self.engine.trigger_key_macro_for_session(target_session, &vk);
+                    self.process_engine_events();
+                }
+                InputBarAction::PageScrollUp => {
+                    if let Some(id) = target_ses_id {
+                        let total = self
+                            .engine
+                            .find_session_by_id(id)
+                            .map(|i| self.engine.sessions[i].buffer.len())
+                            .unwrap_or(0);
+                        self.session_terminal_states
+                            .entry(id)
+                            .or_default()
+                            .page_scroll(true, self.last_visible_rows, total);
+                    } else {
+                        let total = self.engine.windows[self.active_window_tab].buffer.len();
+                        self.terminal_states[self.active_window_tab].page_scroll(
+                            true,
+                            self.last_visible_rows,
+                            total,
+                        );
+                    }
+                }
+                InputBarAction::PageScrollDown => {
+                    if let Some(id) = target_ses_id {
+                        let total = self
+                            .engine
+                            .find_session_by_id(id)
+                            .map(|i| self.engine.sessions[i].buffer.len())
+                            .unwrap_or(0);
+                        self.session_terminal_states
+                            .entry(id)
+                            .or_default()
+                            .page_scroll(false, self.last_visible_rows, total);
+                    } else {
+                        let total = self.engine.windows[self.active_window_tab].buffer.len();
+                        self.terminal_states[self.active_window_tab].page_scroll(
+                            false,
+                            self.last_visible_rows,
+                            total,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn handle_terminal_actions(
+        &mut self,
+        ctx: &Context,
+        ses_idx: Option<usize>,
+        win_id: usize,
+        modal_open: bool,
+        actions: Vec<TerminalAction>,
+    ) {
+        for act in actions {
+            match act {
+                TerminalAction::CopyText(txt) => {
+                    ctx.copy_text(txt);
+                    self.set_toast("Copied");
+                }
+                TerminalAction::SaveSelectionToFile(txt) => {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("Text files", &["txt", "log"])
+                        .set_file_name("selection.txt")
+                        .save_file()
+                    {
+                        if std::fs::write(&path, txt).is_ok() {
+                            self.set_toast(format!("Saved: {}", path.display()));
+                        }
+                    }
+                }
+                TerminalAction::ClearBuffer => {
+                    if let Some(idx) = ses_idx.filter(|&i| i < self.engine.sessions.len()) {
+                        self.engine.sessions[idx].buffer.clear();
+                    } else {
+                        self.engine.windows[win_id].buffer.clear();
+                    }
+                    self.set_toast("Cleared");
+                }
+                TerminalAction::FocusInput => {
+                    if !modal_open {
+                        if let Some(idx) = ses_idx.filter(|&i| i < self.engine.sessions.len()) {
+                            let id = self.engine.sessions[idx].id;
+                            self.session_input_states
+                                .entry(id)
+                                .or_default()
+                                .request_focus = true;
+                        } else {
+                            self.input_state.request_focus = true;
+                        }
+                    }
+                }
+                TerminalAction::OpenUrl(url) => {
+                    ctx.copy_text(url.clone());
+                    self.set_toast(format!("Copied URL: {url}"));
+                }
+            }
+        }
+    }
+
+    fn auto_fit_wrap_width(&mut self, ui: &mut Ui) {
+        if !self.settings.auto_wrap_viewport {
+            return;
+        }
+        let mono = egui::FontId::monospace(self.settings.font_size);
+        let cw = ui.fonts_mut(|f| f.glyph_width(&mono, 'W').max(7.0));
+        let cols = (((ui.available_width() - 28.0) / cw).floor() as usize).clamp(40, 240);
+        if self.engine.config.wrap_length != cols {
+            self.engine.config.set_wrap_length(cols);
+        }
+    }
+
+    fn active_docked_session_index(&self) -> Option<usize> {
+        if let Some(idx) = self.engine.active_session {
+            if let Some(ses) = self.engine.sessions.get(idx) {
+                if !self.detached_sessions.contains(&ses.id) {
+                    return Some(idx);
+                }
+            }
+        }
+        self.engine
+            .sessions
+            .iter()
+            .enumerate()
+            .find(|(_, s)| !self.detached_sessions.contains(&s.id))
+            .map(|(i, _)| i)
+    }
+
+    fn active_input_state_mut(&mut self) -> &mut InputBarState {
+        if let Some(idx) = self.active_docked_session_index() {
+            let id = self.engine.sessions[idx].id;
+            self.session_input_states.entry(id).or_default()
+        } else {
+            &mut self.input_state
+        }
+    }
+
+    fn active_terminal_state_mut(&mut self) -> &mut TerminalViewState {
+        if self.active_window_tab == WIN_MAIN {
+            if let Some(idx) = self.active_docked_session_index() {
+                let id = self.engine.sessions[idx].id;
+                return self.session_terminal_states.entry(id).or_default();
+            }
+        }
+        &mut self.terminal_states[self.active_window_tab]
+    }
+
+    fn active_buffer(&self) -> &ScreenBuffer {
+        if self.active_window_tab == WIN_MAIN {
+            if let Some(idx) = self.active_docked_session_index() {
+                return &self.engine.sessions[idx].buffer;
+            }
+        }
+        &self.engine.windows[self.active_window_tab].buffer
     }
 
     fn unique_session_name(&self, preferred: &str) -> String {
@@ -619,7 +1006,7 @@ impl WinTinApp {
 
         let any_text_focused = ctx.egui_wants_keyboard_input();
         let modal_open = self.modal_state.active.is_some();
-        let search_open = self.terminal_states[self.active_window_tab].search_open;
+        let search_open = self.active_terminal_state_mut().search_open;
 
         ctx.input_mut(|i| {
             if i.consume_key(Modifiers::COMMAND, Key::K) {
@@ -631,7 +1018,11 @@ impl WinTinApp {
             if !modal_open && i.consume_key(Modifiers::COMMAND, Key::F) {
                 open_search = true;
             }
-            if !modal_open && search_open && !any_text_focused && i.consume_key(Modifiers::NONE, Key::Escape) {
+            if !modal_open
+                && search_open
+                && !any_text_focused
+                && i.consume_key(Modifiers::NONE, Key::Escape)
+            {
                 close_search = true;
             }
             if i.consume_key(Modifiers::COMMAND, Key::Plus)
@@ -651,7 +1042,8 @@ impl WinTinApp {
             if !any_text_focused && !modal_open && i.consume_key(Modifiers::COMMAND, Key::A) {
                 select_all = true;
             }
-            let pointer_clicking = i.pointer.any_pressed() || i.pointer.any_click() || i.pointer.any_released();
+            let pointer_clicking =
+                i.pointer.any_pressed() || i.pointer.any_click() || i.pointer.any_released();
             if !any_text_focused && !modal_open && !pointer_clicking {
                 for ev in &i.events {
                     if let egui::Event::Text(t) = ev {
@@ -673,50 +1065,117 @@ impl WinTinApp {
             self.save_settings_if_enabled();
         }
         if open_search {
-            self.terminal_states[self.active_window_tab].open_search();
+            self.active_terminal_state_mut().open_search();
         }
         if close_search {
-            self.terminal_states[self.active_window_tab].close_search();
+            self.active_terminal_state_mut().close_search();
         }
         if copy_sel {
-            if let Some(txt) = self.terminal_states[self.active_window_tab]
-                .selected_text(&self.engine.windows[self.active_window_tab].buffer)
-            {
+            let txt = if self.active_window_tab == WIN_MAIN {
+                if let Some(idx) = self.active_docked_session_index() {
+                    let id = self.engine.sessions[idx].id;
+                    self.session_terminal_states
+                        .get(&id)
+                        .and_then(|st| st.selected_text(&self.engine.sessions[idx].buffer))
+                } else {
+                    self.terminal_states[WIN_MAIN]
+                        .selected_text(&self.engine.windows[WIN_MAIN].buffer)
+                }
+            } else {
+                self.terminal_states[self.active_window_tab]
+                    .selected_text(&self.engine.windows[self.active_window_tab].buffer)
+            };
+            if let Some(txt) = txt {
                 ctx.copy_text(txt);
-                self.set_toast("Selection copied to clipboard");
+                self.set_toast("Copied");
             }
         }
         if select_all {
-            let win = self.active_window_tab;
-            self.terminal_states[win].select_all(&self.engine.windows[win].buffer);
+            let buf_copy_len_info = self.active_buffer().clone();
+            self.active_terminal_state_mut()
+                .select_all(&buf_copy_len_info);
         }
         if !typed_unfocused.is_empty() {
-            self.input_state.text.push_str(&typed_unfocused);
-            self.input_state.request_focus = true;
-            self.input_state.move_cursor_to_end = true;
+            let st = self.active_input_state_mut();
+            st.text.push_str(&typed_unfocused);
+            st.request_focus = true;
+            st.move_cursor_to_end = true;
         }
         if zoom_delta != 0.0 {
-            self.settings.font_size = (self.settings.font_size + zoom_delta).clamp(10.0, 26.0);
+            self.settings.font_size = (self.settings.font_size + zoom_delta).clamp(11.0, 26.0);
             self.save_settings_if_enabled();
         } else if zoom_reset {
-            self.settings.font_size = 14.5;
+            self.settings.font_size = 15.0;
             self.save_settings_if_enabled();
         }
     }
 
     fn show_menu_bar(&mut self, ui: &mut Ui) {
         egui::MenuBar::new().ui(ui, |ui| {
+            let mut quick_launch: Option<LaunchSpec> = None;
+
             ui.menu_button("File", |ui| {
+            if !self.settings.profiles.is_empty() {
+                ui.menu_button("Quick Connect", |ui| {
+                    for prof in &self.settings.profiles {
+                        if prof.characters.is_empty() {
+                            if ui.button(&prof.name).clicked() {
+                                quick_launch =
+                                    Some(prof.resolve_launch(&self.settings.global, None, false));
+                                ui.close();
+                            }
+                        } else {
+                            ui.menu_button(&prof.name, |ui| {
+                                if ui
+                                    .button(format!("{} ({}:{})", prof.name, prof.host, prof.port))
+                                    .clicked()
+                                {
+                                    quick_launch = Some(prof.resolve_launch(
+                                        &self.settings.global,
+                                        None,
+                                        false,
+                                    ));
+                                    ui.close();
+                                }
+                                ui.separator();
+                                for (c_idx, ch) in prof.characters.iter().enumerate() {
+                                    if ui.button(&ch.name).clicked() {
+                                        quick_launch = Some(prof.resolve_launch(
+                                            &self.settings.global,
+                                            Some(c_idx),
+                                            false,
+                                        ));
+                                        ui.close();
+                                    }
+                                    if ui.button(format!("{} (New Window)", ch.name)).clicked() {
+                                        quick_launch = Some(prof.resolve_launch(
+                                            &self.settings.global,
+                                            Some(c_idx),
+                                            true,
+                                        ));
+                                        ui.close();
+                                    }
+                                }
+                            });
+                        }
+                    }
+                });
+                ui.separator();
+            }
                 if ui.button("Connect...   Ctrl+K").clicked() {
                     self.modal_state.open_connect(&self.settings);
                     ui.close();
                 }
-                if ui.button("Launch Local Demo MUD").clicked() {
+                if ui.button("Profiles & Characters...").clicked() {
+                    self.modal_state.open_profiles(&self.settings);
+                    ui.close();
+                }
+                if ui.button("Demo MUD").clicked() {
                     self.launch_demo_mud();
                     ui.close();
                 }
                 ui.separator();
-                if ui.button("Load Command File (#read)...").clicked() {
+                if ui.button("Read Script (#read)...").clicked() {
                     if let Some(path) = rfd::FileDialog::new()
                         .add_filter("WinTin scripts", &["tin", "txt", "rc", "src"])
                         .pick_file()
@@ -727,7 +1186,7 @@ impl WinTinApp {
                     }
                     ui.close();
                 }
-                if ui.button("Save Definitions (#write)...").clicked() {
+                if ui.button("Write Definitions (#write)...").clicked() {
                     if let Some(path) = rfd::FileDialog::new()
                         .add_filter("WinTin scripts", &["tin", "txt"])
                         .set_file_name("wintin26.tin")
@@ -744,12 +1203,15 @@ impl WinTinApp {
                     .active_session()
                     .is_some_and(|s| s.logfile.is_some());
                 let log_label = if is_logging {
-                    "Stop Session Log (#log)"
+                    "Stop Log (#log)"
                 } else {
-                    "Start Session Log (#log)..."
+                    "Start Log (#log)..."
                 };
                 if ui
-                    .add_enabled(self.engine.active_session.is_some(), egui::Button::new(log_label))
+                    .add_enabled(
+                        self.engine.active_session.is_some(),
+                        egui::Button::new(log_label),
+                    )
                     .clicked()
                 {
                     if is_logging {
@@ -773,110 +1235,62 @@ impl WinTinApp {
             });
 
             ui.menu_button("Edit", |ui| {
-                let win = self.active_window_tab;
-                let has_sel = self.terminal_states[win].has_selection();
+                let has_sel = self.active_terminal_state_mut().has_selection();
                 if ui
                     .add_enabled(has_sel, egui::Button::new("Copy   Ctrl+C"))
                     .clicked()
                 {
-                    if let Some(txt) = self.terminal_states[win]
-                        .selected_text(&self.engine.windows[win].buffer)
-                    {
+                    let buf = self.active_buffer().clone();
+                    if let Some(txt) = self.active_terminal_state_mut().selected_text(&buf) {
                         ui.ctx().copy_text(txt);
-                        self.set_toast("Selection copied to clipboard");
+                        self.set_toast("Copied");
                     }
                     ui.close();
                 }
-                if ui.button("Select All").clicked() {
-                    self.terminal_states[win].select_all(&self.engine.windows[win].buffer);
+                if ui.button("Select All   Ctrl+A").clicked() {
+                    let buf = self.active_buffer().clone();
+                    self.active_terminal_state_mut().select_all(&buf);
                     ui.close();
                 }
-                if ui
-                    .add_enabled(has_sel, egui::Button::new("Save Selection to File..."))
-                    .clicked()
-                {
-                    if let Some(txt) = self.terminal_states[win]
-                        .selected_text(&self.engine.windows[win].buffer)
-                    {
-                        if let Some(path) = rfd::FileDialog::new()
-                            .add_filter("Text files", &["txt"])
-                            .set_file_name("selection.txt")
-                            .save_file()
-                        {
-                            let _ = std::fs::write(path, txt);
+                ui.separator();
+                if ui.button("Find   Ctrl+F").clicked() {
+                    self.active_terminal_state_mut().open_search();
+                    ui.close();
+                }
+                if ui.button("Clear Output").clicked() {
+                    if self.active_window_tab == WIN_MAIN {
+                        if let Some(idx) = self.active_docked_session_index() {
+                            self.engine.sessions[idx].buffer.clear();
+                        } else {
+                            self.engine.windows[WIN_MAIN].buffer.clear();
                         }
+                    } else {
+                        self.engine.windows[self.active_window_tab].buffer.clear();
                     }
+                    self.active_terminal_state_mut().clear_selection();
                     ui.close();
                 }
                 ui.separator();
-                if ui.button("Find in Output   Ctrl+F").clicked() {
-                    self.terminal_states[win].open_search();
-                    ui.close();
-                }
-                if ui.button("Clear Output Buffer").clicked() {
-                    self.engine.windows[win].buffer.clear();
-                    self.terminal_states[win].clear_selection();
-                    ui.close();
-                }
-                ui.separator();
-                if ui.button("Definitions...   Ctrl+D").clicked() {
-                    self.settings.show_inspector = true;
-                    self.inspector_state.tab = InspectorTab::Definitions;
-                    ui.close();
-                }
-                if ui.button("MUD Sound Protocol (MSP)...").clicked() {
+                if ui.button("MSP Sound...").clicked() {
                     self.modal_state.active = Some(ActiveModal::MspOptions);
                     ui.close();
                 }
             });
 
             ui.menu_button("View", |ui| {
-                ui.menu_button("Theme", |ui| {
-                    for &preset in ThemePreset::ALL {
-                        if ui
-                            .selectable_label(self.settings.theme == preset, preset.display_name())
-                            .clicked()
-                        {
-                            self.settings.theme = preset;
-                            self.settings.custom_fg = None;
-                            self.settings.custom_bg = None;
-                            self.settings.custom_ansi_normal = None;
-                            self.settings.custom_ansi_bright = None;
-                            self.palette = self.settings.effective_palette();
-                            self.save_settings_if_enabled();
-                            ui.close();
-                        }
-                    }
-                });
-                if ui.button("Appearance, Colors & Fonts...").clicked() {
-                    self.modal_state.settings_tab = SettingsTab::ThemeAndColors;
+                if ui.button("Settings...").clicked() {
+                    self.modal_state.settings_tab = SettingsTab::Display;
                     self.modal_state.active = Some(ActiveModal::Settings);
                     ui.close();
                 }
-                if ui.button("Text Wrap & Scrollback...").clicked() {
-                    self.modal_state.settings_tab = SettingsTab::TypographyAndWrap;
-                    self.modal_state.active = Some(ActiveModal::Settings);
-                    ui.close();
-                }
-                ui.separator();
                 if ui
-                    .checkbox(&mut self.settings.show_inspector, "Inspector Drawer   Ctrl+D")
+                    .checkbox(&mut self.settings.show_inspector, "Inspector   Ctrl+D")
                     .changed()
                 {
                     self.save_settings_if_enabled();
                 }
-                if ui.button("Smart Client (BPP)").clicked() {
-                    self.settings.show_inspector = true;
-                    self.inspector_state.tab = InspectorTab::SmartClient;
-                    ui.close();
-                }
-                if ui.button("Debug & Mapper Log").clicked() {
-                    self.settings.show_inspector = true;
-                    self.inspector_state.tab = InspectorTab::DebugAndMap;
-                    ui.close();
-                }
                 if ui
-                    .checkbox(&mut self.settings.raw_ansi_mode, "Raw ANSI Escape View")
+                    .checkbox(&mut self.settings.raw_ansi_mode, "Raw ANSI")
                     .changed()
                 {
                     self.save_settings_if_enabled();
@@ -884,33 +1298,42 @@ impl WinTinApp {
             });
 
             ui.menu_button("Session", |ui| {
+                if let Some(idx) = self.active_docked_session_index() {
+                    let ses_id = self.engine.sessions[idx].id;
+                    if ui.button("Pop Out to Window").clicked() {
+                        self.detach_session(ses_id);
+                        ui.close();
+                    }
+                    ui.separator();
+                }
+
                 let mut sw = self.engine.config.speedwalk;
-                if ui.checkbox(&mut sw, "Speedwalk (#speedwalk)").changed() {
+                if ui.checkbox(&mut sw, "Speedwalk").changed() {
                     self.engine.submit_input("#speedwalk");
                     self.process_engine_events();
                 }
                 let mut ec = self.engine.config.echo;
-                if ui.checkbox(&mut ec, "Echo Debug (#echo)").changed() {
+                if ui.checkbox(&mut ec, "Echo Debug").changed() {
                     self.engine.submit_input("#echo");
                     self.process_engine_events();
                 }
                 let mut ps = self.engine.config.presub;
-                if ui.checkbox(&mut ps, "Pre-Sub Actions (#presub)").changed() {
+                if ui.checkbox(&mut ps, "Pre-Sub Actions").changed() {
                     self.engine.submit_input("#presub");
                     self.process_engine_events();
                 }
                 let mut ts = self.engine.config.togglesubs;
-                if ui.checkbox(&mut ts, "Ignore Substitutes (#togglesubs)").changed() {
+                if ui.checkbox(&mut ts, "Ignore Substitutes").changed() {
                     self.engine.submit_input("#togglesubs");
                     self.process_engine_events();
                 }
                 let mut vb = self.engine.config.verbatim;
-                if ui.checkbox(&mut vb, "Verbatim Mode (#verbatim)").changed() {
+                if ui.checkbox(&mut vb, "Verbatim").changed() {
                     self.engine.submit_input("#verbatim");
                     self.process_engine_events();
                 }
                 let mut sp = self.engine.splitting;
-                if ui.checkbox(&mut sp, "Split Input Window (#split)").changed() {
+                if ui.checkbox(&mut sp, "Split Input").changed() {
                     let cmd = if sp { "#split" } else { "#unsplit" };
                     self.engine.submit_input(cmd);
                     self.process_engine_events();
@@ -922,17 +1345,17 @@ impl WinTinApp {
                     .map(|s| (s.ignore, s.tickstatus))
                 {
                     ui.separator();
-                    if ui.checkbox(&mut ign, "Ignore Actions (#ignore)").changed() {
+                    if ui.checkbox(&mut ign, "Ignore Actions").changed() {
                         self.engine.submit_input("#ignore");
                         self.process_engine_events();
                     }
-                    if ui.checkbox(&mut tick, "Ticker Active (#tickon)").changed() {
+                    if ui.checkbox(&mut tick, "Ticker").changed() {
                         let cmd = if tick { "#tickon" } else { "#tickoff" };
                         self.engine.submit_input(cmd);
                         self.process_engine_events();
                     }
                     ui.separator();
-                    if ui.button("Disconnect Active Session (#zap)").clicked() {
+                    if ui.button("Disconnect (#zap)").clicked() {
                         self.engine.submit_input("#zap");
                         self.process_engine_events();
                         ui.close();
@@ -941,12 +1364,12 @@ impl WinTinApp {
             });
 
             ui.menu_button("Help", |ui| {
-                if ui.button("WinTin Command Reference (#help)").clicked() {
+                if ui.button("Commands (#help)").clicked() {
                     self.engine.submit_input("#help");
                     self.process_engine_events();
                     ui.close();
                 }
-                if ui.button("Keyboard Shortcuts...").clicked() {
+                if ui.button("Shortcuts...").clicked() {
                     self.modal_state.active = Some(ActiveModal::Shortcuts);
                     ui.close();
                 }
@@ -956,51 +1379,64 @@ impl WinTinApp {
                     ui.close();
                 }
             });
+
+            if let Some(spec) = quick_launch {
+                self.launch_spec(spec);
+            }
         });
     }
 
     fn show_tab_strip(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
-            // 1. Main / Session tabs
-            if self.engine.sessions.is_empty() {
+            let docked_sessions: Vec<(usize, u64, String, String, bool, usize)> = self
+                .engine
+                .sessions
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| !self.detached_sessions.contains(&s.id))
+                .map(|(i, s)| {
+                    let tab_label = self
+                        .session_titles
+                        .get(&s.id)
+                        .cloned()
+                        .unwrap_or_else(|| s.name.clone());
+                    (
+                        i,
+                        s.id,
+                        s.name.clone(),
+                        tab_label,
+                        self.active_docked_session_index() == Some(i)
+                            && self.active_window_tab == WIN_MAIN,
+                        s.unread_lines,
+                    )
+                })
+                .collect();
+
+            if docked_sessions.is_empty() {
                 let active = self.active_window_tab == WIN_MAIN;
                 self.tab_pill(
                     ui,
                     active,
                     Some(self.palette.muted_fg()),
-                    "Main Console",
+                    "Console",
                     0,
                     false,
+                    None,
                     |app| app.active_window_tab = WIN_MAIN,
                     |_| {},
                 );
             } else {
-                let session_summaries: Vec<(usize, String, String, bool, usize)> = self
-                    .engine
-                    .sessions
-                    .iter()
-                    .enumerate()
-                    .map(|(i, s)| {
-                        (
-                            i,
-                            s.name.clone(),
-                            format!("{}:{}", s.host, s.port),
-                            self.engine.active_session == Some(i) && self.active_window_tab == WIN_MAIN,
-                            s.unread_lines,
-                        )
-                    })
-                    .collect();
-
-                for (_idx, name, addr, is_active, unread) in session_summaries {
+                for (_idx, ses_id, name, tab_label, is_active, unread) in docked_sessions {
                     let close_name = name.clone();
                     let click_name = name.clone();
                     self.tab_pill(
                         ui,
                         is_active,
                         Some(self.palette.success()),
-                        &format!("{name} ({addr})"),
+                        &tab_label,
                         unread,
                         true,
+                        Some(ses_id),
                         move |app| {
                             app.active_window_tab = WIN_MAIN;
                             if app.engine.active_session_name() != Some(click_name.as_str()) {
@@ -1017,7 +1453,25 @@ impl WinTinApp {
                 }
             }
 
-            // 2. Open Child Output Windows (`1..=9` from `#openwin` / `#highlight 5X..6X`)
+            // Detached sessions indicator chips (click to dock back into main window)
+            let detached_list: Vec<(u64, String)> = self
+                .engine
+                .sessions
+                .iter()
+                .filter(|s| self.detached_sessions.contains(&s.id))
+                .map(|s| (s.id, s.name.clone()))
+                .collect();
+            for (ses_id, name) in detached_list {
+                if ui
+                    .add(secondary_button(&format!("{name} [Win]"), &self.palette))
+                    .on_hover_text("Click to dock back into main window")
+                    .clicked()
+                {
+                    self.dock_session(ses_id);
+                }
+            }
+
+            // Open Child Output Windows (`1..=9`)
             let open_children: Vec<(usize, String, usize)> = self
                 .engine
                 .windows
@@ -1031,10 +1485,11 @@ impl WinTinApp {
                 self.tab_pill(
                     ui,
                     is_active,
-                    Some(self.palette.accent()),
+                    Some(self.palette.muted_fg()),
                     &format!("#{win_id} {title}"),
                     unread,
                     true,
+                    None,
                     move |app| {
                         app.active_window_tab = win_id;
                         app.engine.windows[win_id].unread_lines = 0;
@@ -1048,71 +1503,13 @@ impl WinTinApp {
                 );
             }
 
-            // Quick "+ Connect" button
-            let add_btn = egui::Button::new(
-                RichText::new("+ Connect")
-                    .size(12.0)
-                    .color(self.palette.accent()),
-            )
-            .fill(self.palette.elevated_bg())
-            .stroke(Stroke::new(1.0, self.palette.border()))
-            .corner_radius(CornerRadius::same(6));
-            if ui.add(add_btn).on_hover_text("Connect to a MUD (Ctrl+K)").clicked() {
+            if ui
+                .add(secondary_button("+ Connect", &self.palette))
+                .on_hover_text("Ctrl+K")
+                .clicked()
+            {
                 self.modal_state.open_connect(&self.settings);
             }
-
-            // Right-aligned uniform quick tool buttons
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let settings_open = self.modal_state.active == Some(ActiveModal::Settings);
-                let pill_btn = |label: &str, active: bool, pal: &ThemePalette| {
-                    egui::Button::new(
-                        RichText::new(label).size(12.0).color(if active {
-                            Color32::WHITE
-                        } else {
-                            pal.terminal_fg()
-                        }),
-                    )
-                    .fill(if active {
-                        pal.accent()
-                    } else {
-                        pal.elevated_bg()
-                    })
-                    .stroke(Stroke::new(
-                        1.0,
-                        if active { pal.accent() } else { pal.border() },
-                    ))
-                    .corner_radius(CornerRadius::same(6))
-                };
-
-                if ui
-                    .add(pill_btn("Settings", settings_open, &self.palette))
-                    .on_hover_text("Appearance, Fonts & Wrap Length")
-                    .clicked()
-                {
-                    self.modal_state.active = Some(ActiveModal::Settings);
-                }
-                let insp_active = self.settings.show_inspector;
-                if ui
-                    .add(pill_btn("Inspector", insp_active, &self.palette))
-                    .on_hover_text("Definitions, BPP Smart Client, Debug & Path (Ctrl+D)")
-                    .clicked()
-                {
-                    self.settings.show_inspector = !self.settings.show_inspector;
-                    self.save_settings_if_enabled();
-                }
-                let find_open = self.terminal_states[self.active_window_tab].search_open;
-                if ui
-                    .add(pill_btn("Find", find_open, &self.palette))
-                    .on_hover_text("Find in scrollback (Ctrl+F)")
-                    .clicked()
-                {
-                    if find_open {
-                        self.terminal_states[self.active_window_tab].close_search();
-                    } else {
-                        self.terminal_states[self.active_window_tab].open_search();
-                    }
-                }
-            });
         });
     }
 
@@ -1125,6 +1522,7 @@ impl WinTinApp {
         label: &str,
         unread: usize,
         closable: bool,
+        detachable_ses_id: Option<u64>,
         on_click: F,
         on_close: C,
     ) where
@@ -1132,58 +1530,63 @@ impl WinTinApp {
         C: FnOnce(&mut Self),
     {
         let fill = if active {
-            self.palette.terminal_bg()
+            self.palette.elevated_bg()
         } else {
             self.palette.panel_bg()
         };
         let stroke_col = if active {
-            self.palette.accent()
+            self.palette.muted_fg()
         } else {
             self.palette.border()
         };
 
         let mut clicked = false;
         let mut closed = false;
+        let mut pop_out = false;
 
         egui::Frame::new()
             .fill(fill)
             .stroke(Stroke::new(1.0, stroke_col))
-            .corner_radius(CornerRadius::same(6))
-            .inner_margin(Margin::symmetric(8, 3))
+            .corner_radius(CornerRadius::same(5))
+            .inner_margin(Margin::symmetric(9, 4))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 5.0;
+                    ui.spacing_mut().item_spacing.x = 6.0;
                     if let Some(col) = dot_color {
-                        let (r, _) = ui.allocate_exact_size(Vec2::new(7.0, 7.0), egui::Sense::hover());
+                        let (r, _) =
+                            ui.allocate_exact_size(Vec2::new(7.0, 7.0), Sense::hover());
                         ui.painter().circle_filled(r.center(), 3.5, col);
                     }
-                    let txt = RichText::new(label).size(12.0).color(if active {
+                    let txt = RichText::new(label).color(if active {
                         self.palette.terminal_fg()
                     } else {
                         self.palette.muted_fg()
                     });
-                    if ui.add(egui::Label::new(txt).sense(egui::Sense::click())).clicked() {
+                    let lbl_resp = ui.add(egui::Label::new(txt).sense(Sense::click()));
+                    if lbl_resp.clicked() {
                         clicked = true;
                     }
+                    if let Some(ses_id) = detachable_ses_id {
+                        lbl_resp.context_menu(|ui| {
+                            if ui.button("Pop Out to Window").clicked() {
+                                pop_out = true;
+                                ui.close();
+                            }
+                            if ui.button("Disconnect").clicked() {
+                                closed = true;
+                                ui.close();
+                            }
+                        });
+                        let _ = ses_id;
+                    }
                     if unread > 0 && !active {
-                        egui::Frame::new()
-                            .fill(self.palette.accent())
-                            .corner_radius(CornerRadius::same(8))
-                            .inner_margin(Margin::symmetric(5, 0))
-                            .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new(unread.to_string())
-                                        .size(10.0)
-                                        .strong()
-                                        .color(Color32::WHITE),
-                                );
-                            });
+                        chip(ui, &unread.to_string(), self.palette.terminal_fg(), &self.palette);
                     }
                     if closable
                         && ui
                             .add(
                                 egui::Button::new(
-                                    RichText::new("×").size(12.0).color(self.palette.muted_fg()),
+                                    RichText::new("×").color(self.palette.muted_fg()),
                                 )
                                 .frame(false),
                             )
@@ -1194,7 +1597,11 @@ impl WinTinApp {
                 });
             });
 
-        if closed {
+        if pop_out {
+            if let Some(ses_id) = detachable_ses_id {
+                self.detach_session(ses_id);
+            }
+        } else if closed {
             on_close(self);
         } else if clicked {
             on_click(self);
@@ -1203,42 +1610,36 @@ impl WinTinApp {
 
     fn show_status_bar(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
-            // Left: connection indicator & active mode badges
-            if let Some(ses) = self.engine.active_session() {
-                let (r, _) = ui.allocate_exact_size(Vec2::new(8.0, 8.0), egui::Sense::hover());
+            if let Some(idx) = self.active_docked_session_index() {
+                let ses = &self.engine.sessions[idx];
+                let (r, _) = ui.allocate_exact_size(Vec2::new(8.0, 8.0), Sense::hover());
                 ui.painter()
                     .circle_filled(r.center(), 4.0, self.palette.success());
                 ui.label(
                     RichText::new(format!("{} ({}:{})", ses.name, ses.host, ses.port))
                         .small()
-                        .strong()
                         .color(self.palette.terminal_fg()),
                 );
             } else {
-                let (r, _) = ui.allocate_exact_size(Vec2::new(8.0, 8.0), egui::Sense::hover());
+                let (r, _) = ui.allocate_exact_size(Vec2::new(8.0, 8.0), Sense::hover());
                 ui.painter()
                     .circle_filled(r.center(), 4.0, self.palette.muted_fg());
-                ui.label(
-                    RichText::new("Offline: press Ctrl+K to connect or launch Demo MUD")
-                        .small()
-                        .color(self.palette.muted_fg()),
-                );
+                ui.label(RichText::new("Offline").small().color(self.palette.muted_fg()));
             }
 
-            // Compact mode chips
             if self.engine.config.speedwalk {
-                status_chip(ui, "SW", self.palette.accent(), &self.palette);
+                chip(ui, "SW", self.palette.muted_fg(), &self.palette);
             }
             if self.engine.config.verbatim {
-                status_chip(ui, "VERB", self.palette.warning(), &self.palette);
+                chip(ui, "VERB", self.palette.terminal_fg(), &self.palette);
             }
             if self.engine.active_session().is_some_and(|s| s.logfile.is_some()) {
-                status_chip(ui, "LOG", self.palette.success(), &self.palette);
+                chip(ui, "LOG", self.palette.success(), &self.palette);
             }
             if self.engine.active_session().is_some_and(|s| s.ignore) {
-                status_chip(ui, "IGN", self.palette.danger(), &self.palette);
+                chip(ui, "IGN", self.palette.danger(), &self.palette);
             }
-            status_chip(
+            chip(
                 ui,
                 &format!("WRAP {}", self.engine.config.wrap_length),
                 self.palette.muted_fg(),
@@ -1247,10 +1648,9 @@ impl WinTinApp {
 
             if let Some((toast, _)) = &self.status_toast {
                 ui.separator();
-                ui.label(RichText::new(toast).small().color(self.palette.accent()));
+                ui.label(RichText::new(toast).small().color(self.palette.terminal_fg()));
             }
 
-            // Right side: Clock, line count, live Tick countdown, and `#panel 1` / `#panel 2`!
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let clock_str = self
                     .fixed_clock_override
@@ -1264,7 +1664,7 @@ impl WinTinApp {
                 );
 
                 ui.separator();
-                let line_count = self.engine.windows[self.active_window_tab].buffer.len();
+                let line_count = self.active_buffer().len();
                 ui.label(
                     RichText::new(format!("{line_count} lines"))
                         .small()
@@ -1277,16 +1677,15 @@ impl WinTinApp {
                     let col = if secs <= 3 {
                         self.palette.warning()
                     } else {
-                        self.palette.success()
+                        self.palette.muted_fg()
                     };
-                    status_chip(ui, &format!("TICK {secs:02}s"), col, &self.palette);
+                    chip(ui, &format!("TICK {secs:02}s"), col, &self.palette);
                 }
 
-                // Custom `#panel 2` and `#panel 1`
                 for idx in [1usize, 0usize] {
                     if !self.engine.panels[idx].is_empty() {
                         ui.separator();
-                        status_chip(
+                        chip(
                             ui,
                             &self.engine.panels[idx],
                             self.palette.terminal_fg(),
@@ -1312,7 +1711,6 @@ impl eframe::App for WinTinApp {
         if self.quit_requested {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
         } else {
-            // Keep ticker and clock fresh at ~0% idle CPU.
             ui.ctx().request_repaint_after(Duration::from_millis(500));
         }
     }
@@ -1326,6 +1724,88 @@ impl eframe::App for WinTinApp {
     }
 }
 
+/// Expose structured read-only Windows UIA / AccessKit nodes for a live MUD session
+/// so AI agents (such as Cubit) can read game state and recent plain-text output directly
+/// without OCR.
+fn expose_session_uia_nodes(ui: &mut Ui, engine: &WinTinEngine, ses_idx: usize, salt: &str) {
+    let Some(ses) = engine.sessions.get(ses_idx) else {
+        return;
+    };
+    let rect = ui.max_rect();
+    let status_id = Id::unique((salt, "uia_session_status"));
+    let output_id = Id::unique((salt, "uia_terminal_output"));
+
+    let _ = ui.interact(rect, status_id, Sense::hover());
+    let _ = ui.interact(rect, output_id, Sense::hover());
+
+    let last_nonempty = ses
+        .buffer
+        .lines()
+        .iter()
+        .rev()
+        .find(|l| !l.plain.trim().is_empty())
+        .map(|l| l.plain.as_str())
+        .unwrap_or("");
+    let status_val = format!(
+        "session={}; host={}:{}; connected={}; password_mode={}; lines={}; unread={}; tick={}; panel1={}; panel2={}; prompt={}",
+        ses.name,
+        ses.host,
+        ses.port,
+        ses.connected,
+        engine.is_password_mode_for(Some(ses_idx)),
+        ses.buffer.len(),
+        ses.unread_lines,
+        if ses.tickstatus {
+            engine.sec_to_tick.to_string()
+        } else {
+            "off".to_string()
+        },
+        engine.panels[0],
+        engine.panels[1],
+        last_nonempty
+    );
+
+    let transcript = tail_plain_transcript(&ses.buffer, UIA_TRANSCRIPT_TAIL_LINES);
+    let status_label = format!("Session status ({})", ses.name);
+    let output_label = format!("Terminal output ({})", ses.name);
+
+    ui.ctx().accesskit_node_builder(status_id, |node| {
+        node.set_label(status_label);
+        node.set_value(status_val);
+        node.set_read_only();
+    });
+    ui.ctx().accesskit_node_builder(output_id, |node| {
+        node.set_label(output_label);
+        node.set_value(transcript);
+        node.set_read_only();
+    });
+}
+
+fn expose_console_uia_node(ui: &mut Ui, buf: &ScreenBuffer, salt: &str) {
+    let rect = ui.max_rect();
+    let output_id = Id::unique((salt, "uia_console_output"));
+    let _ = ui.interact(rect, output_id, Sense::hover());
+    let transcript = tail_plain_transcript(buf, UIA_TRANSCRIPT_TAIL_LINES);
+    ui.ctx().accesskit_node_builder(output_id, |node| {
+        node.set_label("Terminal output");
+        node.set_value(transcript);
+        node.set_read_only();
+    });
+}
+
+fn tail_plain_transcript(buf: &ScreenBuffer, max_lines: usize) -> String {
+    let total = buf.len();
+    let start = total.saturating_sub(max_lines);
+    let mut out = String::new();
+    for (idx, line) in buf.lines().iter().skip(start).enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        out.push_str(&line.plain);
+    }
+    out
+}
+
 fn apply_settings_to_engine(settings: &AppSettings, engine: &mut WinTinEngine) {
     engine.config.set_wrap_length(settings.wrap_length);
     engine.config.msp_active = settings.msp_active;
@@ -1335,17 +1815,9 @@ fn apply_settings_to_engine(settings: &AppSettings, engine: &mut WinTinEngine) {
     for win in &mut engine.windows {
         win.buffer.set_max_lines(settings.max_scrollback_lines);
     }
-}
-
-fn status_chip(ui: &mut Ui, text: &str, color: Color32, palette: &ThemePalette) {
-    egui::Frame::new()
-        .fill(palette.elevated_bg())
-        .stroke(Stroke::new(1.0, palette.border()))
-        .corner_radius(CornerRadius::same(4))
-        .inner_margin(Margin::symmetric(5, 1))
-        .show(ui, |ui| {
-            ui.label(RichText::new(text).size(10.5).monospace().color(color));
-        });
+    for ses in &mut engine.sessions {
+        ses.buffer.set_max_lines(settings.max_scrollback_lines);
+    }
 }
 
 fn format_local_hms() -> String {

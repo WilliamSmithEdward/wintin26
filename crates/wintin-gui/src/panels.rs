@@ -1,12 +1,7 @@
 //! Collapsible Right-Side Inspector Drawer (`Ctrl+D`):
-//! 1. Definitions Editor (modernized successor to `CTinEditView` — Actions, Aliases,
-//!    Highlights with color swatches, Substitutes, Antisubstitutes, Variables, Pathdirs,
-//!    plus an interactive Live Trigger Tester sandbox!)
-//! 2. BPP Smart Client (faithful fixed replacement for `CMudSheet` / `CContentPage`)
-//! 3. Debug & Mapper Log (`#debug` stream + safe in-memory `#winmap` events)
-//! 4. Path Visualizer (`#path` steps + quick Mark / Return / Unpath / Save controls)
+//! Definitions Editor + Live Trigger Tester, BPP Smart Client, Debug/Map Log, Path.
 
-use crate::theme::ThemePalette;
+use crate::theme::{card_frame, primary_button, secondary_button, ThemePalette};
 use egui::{Color32, CornerRadius, Margin, RichText, ScrollArea, Stroke, Ui};
 use wintin_core::action::{apply_captures, test_action_pattern, ActionVars};
 use wintin_core::highlight::is_valid_highlight_spec;
@@ -59,25 +54,25 @@ impl DefCategory {
 
     pub fn key_hint(self) -> &'static str {
         match self {
-            Self::Actions => "Trigger pattern (e.g. ^%0 hits you for %1)",
-            Self::Aliases => "Alias or VK_* key (e.g. heal, VK_F1)",
-            Self::Highlights => "Text pattern to highlight (e.g. DRAGON)",
-            Self::Substitutes => "Pattern to replace (use '.' right side to gag)",
-            Self::Antisubstitutes => "Pattern excluded from substitutes",
-            Self::Variables => "Variable name (without $)",
-            Self::Pathdirs => "Forward direction (e.g. n, nw, enter)",
+            Self::Actions => "Pattern",
+            Self::Aliases => "Alias or VK_F1",
+            Self::Highlights => "Pattern",
+            Self::Substitutes => "Pattern",
+            Self::Antisubstitutes => "Pattern",
+            Self::Variables => "Name",
+            Self::Pathdirs => "Direction",
         }
     }
 
     pub fn val_hint(self) -> &'static str {
         match self {
-            Self::Actions => "Commands to execute (e.g. flee; say ouch %1)",
-            Self::Aliases => "Command expansion (e.g. cast 'cure light' %0)",
-            Self::Highlights => "Color or window code (e.g. yellow, b blue, 51)",
-            Self::Substitutes => "Replacement text (or '.' to gag line)",
-            Self::Antisubstitutes => "(Mirrors pattern)",
-            Self::Variables => "Value or comma-separated list",
-            Self::Pathdirs => "Reverse direction (e.g. s, se, out)",
+            Self::Actions => "Commands",
+            Self::Aliases => "Expansion",
+            Self::Highlights => "Color or 50-69",
+            Self::Substitutes => "Replacement or .",
+            Self::Antisubstitutes => "",
+            Self::Variables => "Value",
+            Self::Pathdirs => "Reverse",
         }
     }
 }
@@ -93,14 +88,8 @@ pub struct InspectorState {
     pub edit_priority: String,
     pub selected_key: Option<String>,
     pub validation_error: Option<String>,
-
-    // Live trigger tester sandbox
     pub test_line: String,
-
-    // BPP Smart Client selected tab
     pub bpp_service_idx: usize,
-
-    // Path save alias input
     pub savepath_alias: String,
 }
 
@@ -120,16 +109,10 @@ pub fn show_inspector_drawer(
 ) -> Vec<InspectorAction> {
     let mut actions = Vec::new();
 
-    // Header row with tab pills and close button.
     ui.horizontal(|ui| {
-        ui.label(
-            RichText::new("Inspector")
-                .size(14.0)
-                .strong()
-                .color(palette.terminal_fg()),
-        );
+        ui.label(RichText::new("Inspector").strong());
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.small_button("×").on_hover_text("Close Inspector (Ctrl+D)").clicked() {
+            if ui.small_button("×").on_hover_text("Close (Ctrl+D)").clicked() {
                 actions.push(InspectorAction::CloseDrawer);
             }
         });
@@ -139,12 +122,11 @@ pub fn show_inspector_drawer(
     ui.horizontal_wrapped(|ui| {
         for (tab, label) in [
             (InspectorTab::Definitions, "Definitions"),
-            (InspectorTab::SmartClient, "Smart Client"),
+            (InspectorTab::SmartClient, "BPP"),
             (InspectorTab::DebugAndMap, "Debug & Map"),
             (InspectorTab::Path, "Path"),
         ] {
-            let active = state.tab == tab;
-            if ui.selectable_label(active, label).clicked() {
+            if ui.selectable_label(state.tab == tab, label).clicked() {
                 state.tab = tab;
             }
         }
@@ -156,9 +138,7 @@ pub fn show_inspector_drawer(
             ScrollArea::vertical()
                 .id_salt("inspector_definitions_outer")
                 .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    show_definitions_tab(ui, engine, state, palette);
-                });
+                .show(ui, |ui| show_definitions_tab(ui, engine, state, palette));
         }
         InspectorTab::SmartClient => {
             show_smart_client_tab(ui, engine, state, palette, &mut actions);
@@ -180,7 +160,6 @@ fn show_definitions_tab(
     state: &mut InspectorState,
     palette: &ThemePalette,
 ) {
-    // Scope selector: Active Session vs Common Lists.
     let target_ses = if state.edit_common {
         None
     } else {
@@ -188,15 +167,17 @@ fn show_definitions_tab(
     };
 
     ui.horizontal(|ui| {
-        ui.label(RichText::new("Scope:").small().color(palette.muted_fg()));
         let active_label = engine
             .active_session_name()
             .map(|n| format!("Session: {n}"))
-            .unwrap_or_else(|| "No Active Session".to_string());
+            .unwrap_or_else(|| "Session".to_string());
         if ui
             .add_enabled(
                 engine.active_session.is_some(),
-                egui::Button::selectable(!state.edit_common && engine.active_session.is_some(), active_label),
+                egui::Button::selectable(
+                    !state.edit_common && engine.active_session.is_some(),
+                    active_label,
+                ),
             )
             .clicked()
         {
@@ -204,7 +185,7 @@ fn show_definitions_tab(
             state.selected_key = None;
         }
         if ui
-            .selectable_label(state.edit_common || engine.active_session.is_none(), "Common Lists")
+            .selectable_label(state.edit_common || engine.active_session.is_none(), "Common")
             .clicked()
         {
             state.edit_common = true;
@@ -213,18 +194,18 @@ fn show_definitions_tab(
     });
 
     ui.add_space(4.0);
-
-    // Category selector pills with live item counts.
     ui.horizontal_wrapped(|ui| {
         for &cat in DefCategory::ALL {
             let count = category_list(engine, target_ses, cat).len();
-            let active = state.category == cat;
             let text = if count > 0 {
                 format!("{} ({count})", cat.label())
             } else {
                 cat.label().to_string()
             };
-            if ui.selectable_label(active, RichText::new(text).small()).clicked() {
+            if ui
+                .selectable_label(state.category == cat, RichText::new(text).small())
+                .clicked()
+            {
                 state.category = cat;
                 state.selected_key = None;
                 state.edit_key.clear();
@@ -240,12 +221,10 @@ fn show_definitions_tab(
         egui::TextEdit::singleline(&mut state.filter)
             .id(egui::Id::unique("inspector_def_filter"))
             .desired_width(f32::INFINITY)
-            .hint_text("Filter definitions..."),
+            .hint_text("Filter..."),
     );
 
     ui.add_space(4.0);
-
-    // List of matching entries.
     let filter_lo = state.filter.to_lowercase();
     let entries: Vec<(String, String, String)> = category_list(engine, target_ses, state.category)
         .iter()
@@ -257,70 +236,58 @@ fn show_definitions_tab(
         .map(|n| (n.left.clone(), n.right.clone(), n.pr.clone()))
         .collect();
 
-    let list_h = 122.0f32;
-    egui::Frame::new()
-        .fill(palette.terminal_bg())
-        .stroke(Stroke::new(1.0, palette.border()))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(Margin::same(6))
-        .show(ui, |ui| {
-            ScrollArea::vertical()
-                .id_salt("inspector_def_list")
-                .max_height(list_h)
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    if entries.is_empty() {
-                        ui.label(
-                            RichText::new("No definitions yet. Add one below or via #commands.")
-                                .small()
-                                .italics()
-                                .color(palette.muted_fg()),
-                        );
-                    }
-                    for (left, right, pr) in &entries {
-                        let selected = state.selected_key.as_deref() == Some(left.as_str());
-                        ui.horizontal(|ui| {
-                            if state.category == DefCategory::Actions {
-                                ui.label(
-                                    RichText::new(format!("@{pr}"))
-                                        .small()
-                                        .monospace()
-                                        .color(palette.warning()),
-                                );
-                            } else if state.category == DefCategory::Highlights {
-                                let swatch = highlight_preview_color(right, palette);
-                                let (r, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
-                                ui.painter().rect_filled(r, CornerRadius::same(2), swatch);
-                            }
+    terminal_box(palette).show(ui, |ui| {
+        ScrollArea::vertical()
+            .id_salt("inspector_def_list")
+            .max_height(125.0)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if entries.is_empty() {
+                    ui.label(RichText::new("Empty").small().color(palette.muted_fg()));
+                }
+                for (left, right, pr) in &entries {
+                    let selected = state.selected_key.as_deref() == Some(left.as_str());
+                    ui.horizontal(|ui| {
+                        if state.category == DefCategory::Actions {
+                            ui.label(
+                                RichText::new(format!("@{pr}"))
+                                    .small()
+                                    .monospace()
+                                    .color(palette.muted_fg()),
+                            );
+                        } else if state.category == DefCategory::Highlights {
+                            let swatch = highlight_preview_color(right, palette);
+                            let (r, _) =
+                                ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+                            ui.painter().rect_filled(r, CornerRadius::same(2), swatch);
+                        }
 
-                            let display = if state.category == DefCategory::Antisubstitutes {
-                                left.clone()
+                        let display = if state.category == DefCategory::Antisubstitutes {
+                            left.clone()
+                        } else {
+                            format!("{left} -> {right}")
+                        };
+                        if ui
+                            .selectable_label(selected, RichText::new(display).small().monospace())
+                            .clicked()
+                        {
+                            state.selected_key = Some(left.clone());
+                            state.edit_key = left.clone();
+                            state.edit_val = right.clone();
+                            state.edit_priority = if pr.is_empty() {
+                                "5".to_string()
                             } else {
-                                format!("{left}  ->  {right}")
+                                pr.clone()
                             };
-                            if ui
-                                .selectable_label(selected, RichText::new(display).small().monospace())
-                                .clicked()
-                            {
-                                state.selected_key = Some(left.clone());
-                                state.edit_key = left.clone();
-                                state.edit_val = right.clone();
-                                state.edit_priority = if pr.is_empty() {
-                                    "5".to_string()
-                                } else {
-                                    pr.clone()
-                                };
-                                state.validation_error = None;
-                            }
-                        });
-                    }
-                });
-        });
+                            state.validation_error = None;
+                        }
+                    });
+                }
+            });
+    });
 
     ui.add_space(6.0);
-
-    // Inline Add / Update / Delete editor form.
-    let lbl_key = ui.label(RichText::new("Key / Pattern").small().color(palette.muted_fg()));
+    let lbl_key = ui.label(RichText::new("Key").small().color(palette.muted_fg()));
     ui.add(
         egui::TextEdit::singleline(&mut state.edit_key)
             .id(egui::Id::unique("inspector_def_key"))
@@ -331,7 +298,7 @@ fn show_definitions_tab(
 
     if state.category != DefCategory::Antisubstitutes {
         ui.add_space(3.0);
-        let lbl_val = ui.label(RichText::new("Value / Command").small().color(palette.muted_fg()));
+        let lbl_val = ui.label(RichText::new("Value").small().color(palette.muted_fg()));
         ui.add(
             egui::TextEdit::multiline(&mut state.edit_val)
                 .id(egui::Id::unique("inspector_def_val"))
@@ -345,7 +312,7 @@ fn show_definitions_tab(
     if state.category == DefCategory::Actions {
         ui.add_space(3.0);
         ui.horizontal(|ui| {
-            let lbl = ui.label(RichText::new("Priority (0-9):").small().color(palette.muted_fg()));
+            let lbl = ui.label(RichText::new("Priority").small().color(palette.muted_fg()));
             ui.add(
                 egui::TextEdit::singleline(&mut state.edit_priority)
                     .id(egui::Id::unique("inspector_def_priority"))
@@ -363,11 +330,15 @@ fn show_definitions_tab(
     ui.add_space(4.0);
     ui.horizontal(|ui| {
         let can_save = !state.edit_key.trim().is_empty()
-            && (state.category == DefCategory::Antisubstitutes || !state.edit_val.trim().is_empty());
+            && (state.category == DefCategory::Antisubstitutes
+                || !state.edit_val.trim().is_empty());
         let is_replace = state.selected_key.as_deref() == Some(state.edit_key.as_str());
         let btn_text = if is_replace { "Update" } else { "Add" };
 
-        if ui.add_enabled(can_save, egui::Button::new(btn_text)).clicked() {
+        if ui
+            .add_enabled(can_save, primary_button(btn_text, palette))
+            .clicked()
+        {
             let key = state.edit_key.trim().to_string();
             let val = if state.category == DefCategory::Antisubstitutes {
                 key.clone()
@@ -376,14 +347,17 @@ fn show_definitions_tab(
             };
             let pr = if state.category == DefCategory::Actions {
                 let p = state.edit_priority.trim();
-                if p.is_empty() { "5".to_string() } else { p.to_string() }
+                if p.is_empty() {
+                    "5".to_string()
+                } else {
+                    p.to_string()
+                }
             } else {
                 "0".to_string()
             };
 
             if state.category == DefCategory::Highlights && !is_valid_highlight_spec(&val) {
-                state.validation_error =
-                    Some("Invalid highlight color (use red, yellow, b blue, 1-32, or 50-69).".into());
+                state.validation_error = Some("Invalid highlight spec.".into());
             } else {
                 let mode = if state.category == DefCategory::Actions {
                     ListMode::Priority
@@ -401,8 +375,10 @@ fn show_definitions_tab(
             }
         }
 
-        let can_delete = state.selected_key.is_some();
-        if ui.add_enabled(can_delete, egui::Button::new("Delete")).clicked() {
+        if ui
+            .add_enabled(state.selected_key.is_some(), secondary_button("Delete", palette))
+            .clicked()
+        {
             if let Some(k) = state.selected_key.take() {
                 category_list_mut(engine, target_ses, state.category).delete_exact(&k);
                 state.edit_key.clear();
@@ -414,18 +390,12 @@ fn show_definitions_tab(
     ui.add_space(8.0);
     ui.separator();
 
-    // Live Trigger Tester sandbox!
-    let lbl_test = ui.label(
-        RichText::new("Live Trigger & Highlight Tester")
-            .small()
-            .strong()
-            .color(palette.terminal_fg()),
-    );
+    let lbl_test = ui.label(RichText::new("Trigger Tester").small().strong());
     ui.add(
         egui::TextEdit::singleline(&mut state.test_line)
             .id(egui::Id::unique("inspector_test_line"))
             .desired_width(f32::INFINITY)
-            .hint_text("Paste a sample MUD line to test matches..."),
+            .hint_text("Test line..."),
     )
     .labelled_by(lbl_test.id);
 
@@ -446,7 +416,11 @@ fn show_definitions_tab(
                     .enumerate()
                     .filter_map(|(i, c)| c.map(|_| format!("%{i}='{}'", av.vars[i])))
                     .collect();
-                matched_actions.push((node.left.clone(), node.right.clone(), cap_summary.join(", ")));
+                matched_actions.push((
+                    node.left.clone(),
+                    node.right.clone(),
+                    cap_summary.join(", "),
+                ));
             }
         }
 
@@ -460,11 +434,7 @@ fn show_definitions_tab(
 
         ui.add_space(3.0);
         if matched_actions.is_empty() && matched_highs.is_empty() {
-            ui.label(
-                RichText::new("No active triggers or highlights matched.")
-                    .small()
-                    .color(palette.muted_fg()),
-            );
+            ui.label(RichText::new("No matches").small().color(palette.muted_fg()));
         } else {
             for (pat, cmd, caps) in matched_actions {
                 ui.label(
@@ -474,7 +444,7 @@ fn show_definitions_tab(
                 );
                 if !caps.is_empty() {
                     ui.label(
-                        RichText::new(format!("  Captures: {caps}"))
+                        RichText::new(format!("  {caps}"))
                             .small()
                             .monospace()
                             .color(palette.muted_fg()),
@@ -485,7 +455,7 @@ fn show_definitions_tab(
                 ui.label(
                     RichText::new(format!("Highlight ({col}): {{{pat}}}"))
                         .small()
-                        .color(palette.accent()),
+                        .color(palette.terminal_fg()),
                 );
             }
         }
@@ -499,33 +469,23 @@ fn show_smart_client_tab(
     palette: &ThemePalette,
     actions: &mut Vec<InspectorAction>,
 ) {
-    ui.horizontal(|ui| {
-        let bpp_label = if engine.config.bpp_mode {
-            "BPP Mode: ON"
-        } else {
-            "BPP Mode: OFF"
-        };
-        if ui.button(bpp_label).clicked() {
-            actions.push(InspectorAction::RunCommand("#bpp".to_string()));
-        }
-    });
-    ui.add_space(4.0);
+    let bpp_label = if engine.config.bpp_mode {
+        "BPP: ON"
+    } else {
+        "BPP: OFF"
+    };
+    if ui.add(secondary_button(bpp_label, palette)).clicked() {
+        actions.push(InspectorAction::RunCommand("#bpp".to_string()));
+    }
+    ui.add_space(6.0);
 
     let Some(ses) = engine.active_session() else {
-        ui.label(
-            RichText::new("Connect to a BPP-enabled MUD (or launch Demo MUD and type #bpp then bpp).")
-                .small()
-                .color(palette.muted_fg()),
-        );
+        ui.label(RichText::new("No active session").small().color(palette.muted_fg()));
         return;
     };
 
     if ses.bpp.services.is_empty() {
-        ui.label(
-            RichText::new("No BPP Smart Client services received yet.")
-                .small()
-                .color(palette.muted_fg()),
-        );
+        ui.label(RichText::new("No BPP services").small().color(palette.muted_fg()));
         return;
     }
 
@@ -551,28 +511,22 @@ fn show_smart_client_tab(
         .show(ui, |ui| {
             for (item_idx, item) in svc.contents.iter().enumerate() {
                 let card_w = (ui.available_width() - 4.0).max(120.0);
-                egui::Frame::new()
-                    .fill(palette.surface_bg())
-                    .stroke(Stroke::new(1.0, palette.border()))
-                    .corner_radius(CornerRadius::same(6))
-                    .inner_margin(Margin::symmetric(8, 6))
-                    .show(ui, |ui| {
-                        ui.set_min_width(card_w - 16.0);
-                        ui.label(RichText::new(&item.description).strong());
-                        let cmds = svc.commands_for_item(item_idx);
-                        if !cmds.is_empty() {
-                            ui.add_space(2.0);
-                            ui.horizontal_wrapped(|ui| {
-                                for (_, cmd) in cmds {
-                                    if ui.small_button(&cmd.name).clicked() {
-                                        let formatted =
-                                            cmd.format(&item.reference, &item.description);
-                                        actions.push(InspectorAction::RunCommand(formatted));
-                                    }
+                card_frame(palette).show(ui, |ui| {
+                    ui.set_min_width(card_w - 16.0);
+                    ui.label(RichText::new(&item.description).strong());
+                    let cmds = svc.commands_for_item(item_idx);
+                    if !cmds.is_empty() {
+                        ui.add_space(3.0);
+                        ui.horizontal_wrapped(|ui| {
+                            for (_, cmd) in cmds {
+                                if ui.small_button(&cmd.name).clicked() {
+                                    let formatted = cmd.format(&item.reference, &item.description);
+                                    actions.push(InspectorAction::RunCommand(formatted));
                                 }
-                            });
-                        }
-                    });
+                            }
+                        });
+                    }
+                });
                 ui.add_space(4.0);
             }
         });
@@ -586,54 +540,45 @@ fn show_debug_and_map_tab(
 ) {
     ui.horizontal(|ui| {
         let echo_lbl = if engine.config.echo {
-            "Echo Trace: ON"
+            "Echo: ON"
         } else {
-            "Echo Trace: OFF"
+            "Echo: OFF"
         };
         if ui.small_button(echo_lbl).clicked() {
             actions.push(InspectorAction::RunCommand("#echo".to_string()));
         }
-        if ui.small_button("Clear Debug").clicked() {
+        if ui.small_button("Clear").clicked() {
             engine.windows[WIN_DEBUG].buffer.clear();
         }
     });
     ui.add_space(4.0);
 
-    ui.label(RichText::new("Debug Output").small().strong());
+    ui.label(RichText::new("Debug").small().strong());
     let dbg_h = (ui.available_height() * 0.45).clamp(100.0, 260.0);
-    egui::Frame::new()
-        .fill(palette.terminal_bg())
-        .stroke(Stroke::new(1.0, palette.border()))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(Margin::same(6))
-        .show(ui, |ui| {
-            ScrollArea::vertical()
-                .id_salt("inspector_debug_scroll")
-                .max_height(dbg_h)
-                .stick_to_bottom(true)
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    for line in engine.windows[WIN_DEBUG].buffer.lines() {
-                        if !line.plain.is_empty() {
-                            ui.label(
-                                RichText::new(&line.plain)
-                                    .small()
-                                    .monospace()
-                                    .color(palette.muted_fg()),
-                            );
-                        }
+    terminal_box(palette).show(ui, |ui| {
+        ScrollArea::vertical()
+            .id_salt("inspector_debug_scroll")
+            .max_height(dbg_h)
+            .stick_to_bottom(true)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for line in engine.windows[WIN_DEBUG].buffer.lines() {
+                    if !line.plain.is_empty() {
+                        ui.label(
+                            RichText::new(&line.plain)
+                                .small()
+                                .monospace()
+                                .color(palette.muted_fg()),
+                        );
                     }
-                });
-        });
+                }
+            });
+    });
 
     ui.add_space(8.0);
     ui.horizontal(|ui| {
-        ui.label(RichText::new("Safe #winmap Log").small().strong());
-        let map_lbl = if engine.mapper.active {
-            "Stop Map"
-        } else {
-            "Start Map"
-        };
+        ui.label(RichText::new("Mapper").small().strong());
+        let map_lbl = if engine.mapper.active { "Stop" } else { "Start" };
         if ui.small_button(map_lbl).clicked() {
             let cmd = if engine.mapper.active {
                 "#winmap stop"
@@ -648,35 +593,25 @@ fn show_debug_and_map_tab(
     });
     ui.add_space(4.0);
 
-    egui::Frame::new()
-        .fill(palette.terminal_bg())
-        .stroke(Stroke::new(1.0, palette.border()))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(Margin::same(6))
-        .show(ui, |ui| {
-            ScrollArea::vertical()
-                .id_salt("inspector_map_scroll")
-                .stick_to_bottom(true)
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    if engine.mapper.events.is_empty() {
-                        ui.label(
-                            RichText::new("No #winmap events recorded yet.")
-                                .small()
-                                .italics()
-                                .color(palette.muted_fg()),
-                        );
-                    }
-                    for ev in &engine.mapper.events {
-                        ui.label(
-                            RichText::new(&ev.command)
-                                .small()
-                                .monospace()
-                                .color(palette.accent()),
-                        );
-                    }
-                });
-        });
+    terminal_box(palette).show(ui, |ui| {
+        ScrollArea::vertical()
+            .id_salt("inspector_map_scroll")
+            .stick_to_bottom(true)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if engine.mapper.events.is_empty() {
+                    ui.label(RichText::new("No events").small().color(palette.muted_fg()));
+                }
+                for ev in &engine.mapper.events {
+                    ui.label(
+                        RichText::new(&ev.command)
+                            .small()
+                            .monospace()
+                            .color(palette.terminal_fg()),
+                    );
+                }
+            });
+    });
 }
 
 fn show_path_tab(
@@ -687,13 +622,13 @@ fn show_path_tab(
     actions: &mut Vec<InspectorAction>,
 ) {
     ui.horizontal_wrapped(|ui| {
-        if ui.button("Mark (#mark)").clicked() {
+        if ui.add(secondary_button("Mark", palette)).clicked() {
             actions.push(InspectorAction::RunCommand("#mark".to_string()));
         }
-        if ui.button("Return (#return)").clicked() {
+        if ui.add(secondary_button("Return", palette)).clicked() {
             actions.push(InspectorAction::RunCommand("#return".to_string()));
         }
-        if ui.button("Forget (#unpath)").clicked() {
+        if ui.add(secondary_button("Unpath", palette)).clicked() {
             actions.push(InspectorAction::RunCommand("#unpath".to_string()));
         }
     });
@@ -704,11 +639,11 @@ fn show_path_tab(
             egui::TextEdit::singleline(&mut state.savepath_alias)
                 .id(egui::Id::unique("inspector_savepath_alias"))
                 .desired_width(140.0)
-                .hint_text("Alias name..."),
+                .hint_text("Alias"),
         );
         let can_save = !state.savepath_alias.trim().is_empty();
         if ui
-            .add_enabled(can_save, egui::Button::new("Save Path"))
+            .add_enabled(can_save, primary_button("Save", palette))
             .clicked()
         {
             let name = state.savepath_alias.trim().to_string();
@@ -719,47 +654,41 @@ fn show_path_tab(
 
     ui.add_space(6.0);
     let Some(ses) = engine.active_session() else {
-        ui.label(RichText::new("No active session.").small().color(palette.muted_fg()));
+        ui.label(RichText::new("No active session").small().color(palette.muted_fg()));
         return;
     };
 
-    ui.label(
-        RichText::new(format!("Recorded Steps ({}):", ses.path.len()))
-            .small()
-            .strong(),
-    );
+    ui.label(RichText::new(format!("Steps ({})", ses.path.len())).small().strong());
     ui.add_space(4.0);
+    terminal_box(palette).show(ui, |ui| {
+        if ses.path.is_empty() {
+            ui.label(RichText::new("Empty").small().color(palette.muted_fg()));
+        } else {
+            ui.horizontal_wrapped(|ui| {
+                for (idx, step) in ses.path.iter().enumerate() {
+                    egui::Frame::new()
+                        .fill(palette.elevated_bg())
+                        .corner_radius(CornerRadius::same(4))
+                        .inner_margin(Margin::symmetric(6, 2))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(format!("{}. {}", idx + 1, step.left))
+                                    .small()
+                                    .monospace(),
+                            );
+                        });
+                }
+            });
+        }
+    });
+}
+
+fn terminal_box(palette: &ThemePalette) -> egui::Frame {
     egui::Frame::new()
         .fill(palette.terminal_bg())
         .stroke(Stroke::new(1.0, palette.border()))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(Margin::same(8))
-        .show(ui, |ui| {
-            if ses.path.is_empty() {
-                ui.label(
-                    RichText::new("Define #pathdir {n} {s} and walk to record a path.")
-                        .small()
-                        .italics()
-                        .color(palette.muted_fg()),
-                );
-            } else {
-                ui.horizontal_wrapped(|ui| {
-                    for (idx, step) in ses.path.iter().enumerate() {
-                        egui::Frame::new()
-                            .fill(palette.elevated_bg())
-                            .corner_radius(CornerRadius::same(4))
-                            .inner_margin(Margin::symmetric(6, 2))
-                            .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new(format!("{}. {}", idx + 1, step.left))
-                                        .small()
-                                        .monospace(),
-                                );
-                            });
-                    }
-                });
-            }
-        });
+        .corner_radius(CornerRadius::same(5))
+        .inner_margin(Margin::same(6))
 }
 
 fn category_list(
@@ -822,7 +751,7 @@ fn highlight_preview_color(spec: &str, palette: &ThemePalette) -> Color32 {
         Some((6, true))
     } else if first.starts_with("white") {
         Some((7, true))
-    } else if first.starts_with("grey") {
+    } else if first.starts_with("grey") || first.starts_with("gray") {
         Some((7, false))
     } else {
         None
@@ -831,6 +760,6 @@ fn highlight_preview_color(spec: &str, palette: &ThemePalette) -> Color32 {
     match idx {
         Some((i, true)) => ThemePalette::rgb(palette.ansi_bright[i]),
         Some((i, false)) => ThemePalette::rgb(palette.ansi_normal[i]),
-        None => palette.accent(),
+        None => palette.muted_fg(),
     }
 }

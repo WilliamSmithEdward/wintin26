@@ -4,6 +4,7 @@
 use crate::bpp::BppMudState;
 use crate::config::{HISTORY_SIZE, MAX_BPP_LINES};
 use crate::list::{ListMode, TinList};
+use crate::screen::ScreenBuffer;
 use crate::telnet::TelnetCodec;
 use std::collections::VecDeque;
 use std::fs::File;
@@ -78,7 +79,10 @@ pub struct Session {
     pub in_bpp_packet: bool,
     pub bpp_lines: Vec<String>,
 
-    /// Unread line count when this session is not the active tab.
+    /// Dedicated scrollback buffer for this session (supports independent multi-tab & multi-window views).
+    pub buffer: ScreenBuffer,
+
+    /// Unread line count when this session is not currently visible.
     pub unread_lines: usize,
 }
 
@@ -122,6 +126,7 @@ impl Session {
             bpp: BppMudState::default(),
             in_bpp_packet: false,
             bpp_lines: Vec::with_capacity(MAX_BPP_LINES),
+            buffer: ScreenBuffer::default(),
             unread_lines: 0,
         }
     }

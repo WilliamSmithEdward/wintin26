@@ -272,10 +272,17 @@ impl WinTinEngine {
         }
     }
 
-    /// True if password input should be masked (either server sent Telnet `WILL ECHO`
-    /// or `PROMPT_FOR_PW_TEXT` suppressed `term_echoing`).
+    /// True if password input should be masked for the active session.
     pub fn is_password_mode(&self) -> bool {
-        !self.term_echoing || self.active_session().is_some_and(|s| s.hide_input)
+        self.is_password_mode_for(self.active_session)
+    }
+
+    /// True if password input should be masked for a specific session (or active/global).
+    pub fn is_password_mode_for(&self, ses_idx: Option<usize>) -> bool {
+        !self.term_echoing
+            || ses_idx
+                .and_then(|i| self.sessions.get(i))
+                .is_some_and(|s| s.hide_input)
     }
 
     pub fn elapsed_secs(&self) -> u64 {
@@ -408,15 +415,25 @@ impl WinTinEngine {
         }
     }
 
-    /// Submit a complete user input line (from GUI command bar or paste).
-    /// Handles history expansion/recording, password echo suppression, echoing to display,
-    /// and full `parse_input` dispatch.
+    /// Submit a complete user input line to the active session.
     pub fn submit_input(&mut self, raw_input: &str) {
-        let password_mode = self.is_password_mode();
+        self.submit_input_for_session(None, raw_input);
+    }
+
+    /// Submit a complete user input line targeted to a specific named session (or active session
+    /// when `session_name` is `None`) without switching `active_session`.
+    /// Handles history expansion/recording, password echo suppression, pale-yellow local echo,
+    /// and full `parse_input` dispatch.
+    pub fn submit_input_for_session(&mut self, session_name: Option<&str>, raw_input: &str) {
+        let target_ses = match session_name {
+            Some(name) => self.find_session_index(name),
+            None => self.active_session,
+        };
+        let password_mode = self.is_password_mode_for(target_ses);
         let mut command = raw_input.to_string();
 
         if !password_mode {
-            if let Some(idx) = self.active_session {
+            if let Some(idx) = target_ses {
                 if !command.is_empty() && command != self.prev_command {
                     command = self.sessions[idx].expand_and_record_history(&command);
                 }
@@ -424,32 +441,40 @@ impl WinTinEngine {
             if !command.is_empty() {
                 self.prev_command = command.clone();
             }
-            if self.splitting {
-                self.show_in_window(&format!("{command}\r\n> "), WIN_INPUT);
+            // Soft pale yellow local echo for sent commands (`\x1b[99m` restores prior ANSI state).
+            let echoed = if command.is_empty() {
+                "\r\n".to_string()
             } else {
-                // Echo user command cleanly in main window (subtle local echo matching classic WinTin).
-                self.show_in_window(&format!("{command}\r\n"), WIN_MAIN);
+                format!("\x1b[38;2;242;229;168m{command}\x1b[99m\r\n")
+            };
+            if self.splitting {
+                self.show_in_window(&format!("{echoed}> "), WIN_INPUT);
+            } else {
+                self.echo_main(&echoed, target_ses);
             }
         } else {
             self.term_echoing = true;
-            if let Some(ses) = self.active_session_mut() {
-                ses.hide_input = false;
+            if let Some(idx) = target_ses {
+                if let Some(ses) = self.sessions.get_mut(idx) {
+                    ses.hide_input = false;
+                }
             }
             if !self.splitting {
-                self.show_in_window("\r\n", WIN_MAIN);
+                self.echo_main("\r\n", target_ses);
             }
         }
 
-        let target_ses = self.active_session;
         self.parse_input(&command, target_ses);
     }
 
-    /// Dispatch a WinTin special key macro (e.g. `"VK_F1"`, `"VK_NUMPAD8"`, `"VK_PGUP"`).
-    /// Faithful port of `MAIN.C::tinspecchar`. Returns `true` if a macro alias matched and ran.
-    pub fn trigger_key_macro(&mut self, vk_name: &str) -> bool {
+    /// Dispatch a WinTin special key macro for a specific session (or active session).
+    pub fn trigger_key_macro_for_session(&mut self, session_name: Option<&str>, vk_name: &str) -> bool {
+        let target_ses = match session_name {
+            Some(name) => self.find_session_index(name),
+            None => self.active_session,
+        };
         let body = {
-            let aliases = self
-                .active_session
+            let aliases = target_ses
                 .and_then(|i| self.sessions.get(i))
                 .map(|s| &s.aliases)
                 .unwrap_or(&self.common.aliases);
@@ -459,12 +484,17 @@ impl WinTinEngine {
         };
 
         if let Some(cmd) = body {
-            let target = self.active_session;
-            self.parse_input(&cmd, target);
+            self.parse_input(&cmd, target_ses);
             true
         } else {
             false
         }
+    }
+
+    /// Dispatch a WinTin special key macro (e.g. `"VK_F1"`, `"VK_NUMPAD8"`, `"VK_PGUP"`).
+    /// Faithful port of `MAIN.C::tinspecchar`. Returns `true` if a macro alias matched and ran.
+    pub fn trigger_key_macro(&mut self, vk_name: &str) -> bool {
+        self.trigger_key_macro_for_session(None, vk_name)
     }
 
     /// Tab-complete the last word of `input` against `tab_words` (`MAIN.C::do_tab_complete`),
@@ -750,13 +780,16 @@ impl WinTinEngine {
             let is_active = self.active_session == Some(cur_idx);
             let is_snooped = self.sessions[cur_idx].snoopstatus;
 
-            if is_active {
-                self.conio(&output_accum);
-            } else if is_snooped {
-                self.snoop_output(&output_accum, cur_idx);
-            } else {
-                let new_lines = output_accum.matches('\n').count().max(1);
-                self.sessions[cur_idx].unread_lines += new_lines;
+            // Always update the session's own buffer so background tabs and detached windows stay live.
+            self.conio_for_session(&output_accum, Some(cur_idx));
+
+            if !is_active {
+                if is_snooped {
+                    self.snoop_output(&output_accum, cur_idx);
+                } else {
+                    let new_lines = output_accum.matches('\n').count().max(1);
+                    self.sessions[cur_idx].unread_lines += new_lines;
+                }
             }
         } else {
             // Session was closed mid-chunk (e.g. by `#zap` trigger); still display any prior lines.
@@ -1473,12 +1506,31 @@ impl WinTinEngine {
         }
     }
 
+    fn echo_main(&mut self, text: &str, ses_idx: Option<usize>) {
+        if let Some(idx) = ses_idx {
+            if let Some(ses) = self.sessions.get_mut(idx) {
+                ses.buffer.append_str(text);
+            }
+        }
+        if ses_idx.is_none() || ses_idx == self.active_session {
+            self.show_in_window(text, WIN_MAIN);
+        }
+    }
+
     pub fn conio(&mut self, text: &str) {
+        self.conio_for_session(text, self.active_session);
+    }
+
+    pub fn conio_for_session(&mut self, text: &str, ses_idx: Option<usize>) {
         let chunks = split_window_switches(text);
         for chunk in chunks {
-            self.show_in_window(&chunk.text, chunk.window);
-            if chunk.also_main && chunk.window != WIN_MAIN {
-                self.show_in_window(&chunk.text, WIN_MAIN);
+            if chunk.window == WIN_MAIN {
+                self.echo_main(&chunk.text, ses_idx);
+            } else {
+                self.show_in_window(&chunk.text, chunk.window);
+                if chunk.also_main {
+                    self.echo_main(&chunk.text, ses_idx);
+                }
             }
         }
     }
@@ -1505,8 +1557,14 @@ impl WinTinEngine {
     }
 
     pub fn tintin_puts2(&mut self, text: &str, ses_idx: Option<usize>) {
-        if (ses_idx == self.active_session || ses_idx.is_none()) && self.puts_echoing {
-            self.conio(&format!("{text}\r\n"));
+        if !self.puts_echoing {
+            return;
+        }
+        let line = format!("{text}\r\n");
+        if let Some(idx) = ses_idx {
+            self.conio_for_session(&line, Some(idx));
+        } else {
+            self.conio_for_session(&line, self.active_session);
         }
     }
 
