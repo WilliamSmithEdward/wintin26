@@ -263,12 +263,25 @@ fn gui_uia_automation_submission_profile_inheritance_and_session_isolation() {
     app.sync_dock_tabs();
 
     app.engine.submit_input_for_session(Some("lucia"), "cast cure");
+    app.engine
+        .submit_input_for_session(Some("lucia"), "#alias bl {c 'bless'}");
+    app.engine.submit_input_for_session(Some("lucia"), "#al");
     assert_eq!(app.engine.active_session_name(), Some("payne"));
 
     let lucia = &app.engine.sessions[app.engine.find_session_index("lucia").unwrap()];
     let payne = &app.engine.sessions[app.engine.find_session_index("payne").unwrap()];
     assert!(lucia.buffer.lines().iter().any(|l| l.plain == "cast cure"));
+    assert!(lucia
+        .buffer
+        .lines()
+        .iter()
+        .any(|l| l.plain.contains("{bl}={c 'bless'}")));
     assert!(!payne.buffer.lines().iter().any(|l| l.plain == "cast cure"));
+    assert!(!payne
+        .buffer
+        .lines()
+        .iter()
+        .any(|l| l.plain.contains("{bl}={c 'bless'}")));
 
     let payne_id = payne.id;
     let leaf_id = app.dock.focused_leaf;
