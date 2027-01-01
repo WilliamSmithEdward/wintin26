@@ -59,7 +59,7 @@ pub struct TerminalViewState {
     pub focus_search_next: bool,
 
     // Per-line shaped Galley cache for O(1) steady-state frame rendering.
-    galley_cache_key: (u32, bool, [u8; 3]),
+    galley_cache_key: (u32, bool, [u8; 3], usize),
     galley_cache: HashMap<u64, (usize, usize, Arc<egui::Galley>)>,
 }
 
@@ -82,7 +82,7 @@ impl Default for TerminalViewState {
             search_current: 0,
             search_dirty: false,
             focus_search_next: false,
-            galley_cache_key: (0, false, [0, 0, 0]),
+            galley_cache_key: (0, false, [0, 0, 0], 0),
             galley_cache: HashMap::new(),
         }
     }
@@ -227,12 +227,6 @@ pub fn show_terminal_viewport(
     let mut actions = Vec::new();
     state.sync_buffer_changes(buffer);
 
-    let cache_key = (font_size.to_bits(), raw_ansi_mode, palette.terminal_fg);
-    if state.galley_cache_key != cache_key {
-        state.galley_cache.clear();
-        state.galley_cache_key = cache_key;
-    }
-
     let mono_font = FontId::monospace(font_size);
     let bold_font = FontId::new(font_size, FontFamily::Name(MONO_BOLD_FAMILY.into()));
     let (char_width, base_height) = ui.fonts_mut(|f| {
@@ -253,6 +247,18 @@ pub fn show_terminal_viewport(
     let padding_x = 12.0f32;
     let padding_y = 8.0f32;
     let bottom_pad = 4.0f32;
+    let max_cols = (((outer_rect.width() - padding_x * 2.0) / char_width).floor() as usize).max(8);
+
+    let cache_key = (
+        font_size.to_bits(),
+        raw_ansi_mode,
+        palette.terminal_fg,
+        max_cols,
+    );
+    if state.galley_cache_key != cache_key {
+        state.galley_cache.clear();
+        state.galley_cache_key = cache_key;
+    }
 
     // Solid terminal background across the entire viewport.
     ui.painter()
@@ -404,6 +410,7 @@ pub fn show_terminal_viewport(
                 &bold_font,
                 char_width,
                 row_height,
+                max_cols,
                 raw_ansi_mode,
                 selection_range,
                 row_matches,
@@ -601,6 +608,7 @@ fn paint_terminal_line(
     bold_font: &FontId,
     char_width: f32,
     row_height: f32,
+    max_cols: usize,
     raw_ansi_mode: bool,
     selection_range: Option<(CellPos, CellPos)>,
     search_hits: Option<&Vec<(usize, usize, bool)>>,
@@ -678,23 +686,58 @@ fn paint_terminal_line(
         return;
     }
 
+    let overflowed = if raw_ansi_mode {
+        line.raw.chars().count() > max_cols
+    } else {
+        line.plain.chars().count() > max_cols
+    };
+    let trunc_cols = if overflowed {
+        Some(max_cols.saturating_sub(4))
+    } else {
+        None
+    };
+
     let sig = (line.plain.len(), line.spans.len());
     let galley = if cacheable {
         if let Some((plen, slen, cached)) = galley_cache.get(&abs_line_id) {
             if (*plen, *slen) == sig {
                 Arc::clone(cached)
             } else {
-                let g = build_line_galley(ui, line, palette, mono_font, bold_font, raw_ansi_mode);
+                let g = build_line_galley(
+                    ui,
+                    line,
+                    palette,
+                    mono_font,
+                    bold_font,
+                    raw_ansi_mode,
+                    trunc_cols,
+                );
                 galley_cache.insert(abs_line_id, (sig.0, sig.1, Arc::clone(&g)));
                 g
             }
         } else {
-            let g = build_line_galley(ui, line, palette, mono_font, bold_font, raw_ansi_mode);
+            let g = build_line_galley(
+                ui,
+                line,
+                palette,
+                mono_font,
+                bold_font,
+                raw_ansi_mode,
+                trunc_cols,
+            );
             galley_cache.insert(abs_line_id, (sig.0, sig.1, Arc::clone(&g)));
             g
         }
     } else {
-        build_line_galley(ui, line, palette, mono_font, bold_font, raw_ansi_mode)
+        build_line_galley(
+            ui,
+            line,
+            palette,
+            mono_font,
+            bold_font,
+            raw_ansi_mode,
+            trunc_cols,
+        )
     };
     let y_offset = ((row_height - galley.size().y) * 0.5).max(0.0).round();
     painter.galley(
@@ -702,6 +745,34 @@ fn paint_terminal_line(
         galley,
         palette.terminal_fg(),
     );
+
+    if overflowed {
+        // Visually distinct `...` pill badge at the right edge (clearly UI chrome,
+        // distinct from MUD game text; full line remains intact for copy & UIA).
+        let badge_w = (char_width * 3.0 + 8.0).round();
+        let badge_h = (row_height - 4.0).max(12.0).round();
+        let badge_rect = Rect::from_min_size(
+            Pos2::new(
+                (row_rect.max.x - badge_w - 8.0).round(),
+                (row_rect.center().y - badge_h * 0.5).round(),
+            ),
+            Vec2::new(badge_w, badge_h),
+        );
+        painter.rect_filled(badge_rect, CornerRadius::same(3), palette.elevated_bg());
+        painter.rect_stroke(
+            badge_rect,
+            CornerRadius::same(3),
+            Stroke::new(1.0, palette.border()),
+            egui::StrokeKind::Inside,
+        );
+        painter.text(
+            badge_rect.center(),
+            Align2::CENTER_CENTER,
+            "...",
+            FontId::proportional((mono_font.size - 2.0).clamp(10.0, 14.0)),
+            palette.muted_fg(),
+        );
+    }
 }
 
 fn build_line_galley(
@@ -711,14 +782,19 @@ fn build_line_galley(
     mono_font: &FontId,
     bold_font: &FontId,
     raw_ansi_mode: bool,
+    trunc_cols: Option<usize>,
 ) -> Arc<egui::Galley> {
     let mut job = LayoutJob::default();
     job.wrap.max_width = f32::INFINITY;
 
     if raw_ansi_mode {
         let escaped = line.raw.replace('\x1b', "ESC");
+        let text: String = match trunc_cols {
+            Some(max_c) => escaped.chars().take(max_c).collect(),
+            None => escaped,
+        };
         job.append(
-            &escaped,
+            &text,
             0.0,
             TextFormat {
                 font_id: mono_font.clone(),
@@ -727,7 +803,11 @@ fn build_line_galley(
             },
         );
     } else {
+        let mut remaining = trunc_cols.unwrap_or(usize::MAX);
         for span in &line.spans {
+            if remaining == 0 {
+                break;
+            }
             let (fg, _) = palette.resolve_style(span.style);
             let font_id = if span.style.bold {
                 bold_font.clone()
@@ -739,17 +819,22 @@ fn build_line_galley(
             } else {
                 Stroke::NONE
             };
-            job.append(
-                &span.text,
-                0.0,
-                TextFormat {
-                    font_id,
-                    color: fg,
-                    italics: span.style.italic,
-                    underline,
-                    ..Default::default()
-                },
-            );
+            let fmt = TextFormat {
+                font_id,
+                color: fg,
+                italics: span.style.italic,
+                underline,
+                ..Default::default()
+            };
+            let span_chars = span.text.chars().count();
+            if span_chars <= remaining {
+                job.append(&span.text, 0.0, fmt);
+                remaining -= span_chars;
+            } else {
+                let cut: String = span.text.chars().take(remaining).collect();
+                job.append(&cut, 0.0, fmt);
+                remaining = 0;
+            }
         }
     }
 

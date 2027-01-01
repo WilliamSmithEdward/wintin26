@@ -1758,16 +1758,16 @@ impl WinTinApp {
     }
 
     fn auto_fit_wrap_width(&mut self, ui: &mut Ui, ses_idx: usize) {
-        if !self.settings.auto_wrap_viewport {
-            return;
-        }
         let mono = egui::FontId::monospace(self.settings.font_size);
         let cw = ui.fonts_mut(|f| f.glyph_width(&mono, 'W').max(7.0));
         let cols = (((ui.available_width() - 28.0) / cw).floor() as usize).clamp(40, 240);
         if let Some(ses) = self.engine.sessions.get_mut(ses_idx) {
             ses.telnet.terminal_cols = cols as u16;
         }
-        if self.engine.active_session == Some(ses_idx) && self.engine.config.wrap_length != cols {
+        if self.settings.auto_wrap_viewport
+            && self.engine.active_session == Some(ses_idx)
+            && self.engine.config.wrap_length != cols
+        {
             self.engine.config.set_wrap_length(cols);
         }
     }
@@ -2131,7 +2131,7 @@ fn apply_settings_to_engine(settings: &AppSettings, engine: &mut WinTinEngine) {
             engine.config.set_wrap_length(settings.wrap_length.max(120));
         }
     } else {
-        engine.config.set_wrap_length(settings.wrap_length);
+        engine.config.set_wrap_length(settings.wrap_length.max(1000));
     }
     engine.config.msp_active = settings.msp_active;
     engine.config.msp_require_newline = settings.msp_require_newline;
