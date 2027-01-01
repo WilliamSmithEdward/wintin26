@@ -224,3 +224,24 @@ fn regression_triggered_action_echoes_in_pale_orange_after_trigger_line() {
         "silent internal/false-branch action must not emit pale-orange echo into terminal"
     );
 }
+
+#[test]
+fn regression_session_died_notice_never_pollutes_other_session_buffer() {
+    let mut e = WinTinEngine::new();
+    e.create_local_session("Payne", "localhost", 4000).unwrap();
+    e.create_local_session("Ceralicia", "localhost", 4000)
+        .unwrap();
+    e.feed_mud_text("Payne", "Make a choice: ");
+
+    e.handle_session_closed("Ceralicia", Some("Remote host closed the connection."));
+
+    let payne = &e.sessions[e.find_session_index("Payne").unwrap()];
+    assert!(
+        !payne
+            .buffer
+            .lines()
+            .iter()
+            .any(|l| l.plain.contains("DIED") || l.plain.contains("ACTIVATED")),
+        "other session's window must never receive Ceralicia's DIED/ACTIVATED notice"
+    );
+}

@@ -401,10 +401,15 @@ impl WinTinEngine {
             self.common.pathdirs = removed.pathdirs;
         }
 
-        if let Some(reason) = reason.filter(|r| !r.is_empty()) {
-            self.tintin_puts(&format!("#SESSION '{}' DIED ({reason}).", removed.name), None);
+        // Route session lifecycle notices to the global console (`WIN_MAIN`) only so
+        // closing/disconnecting one session never pollutes another live session's window.
+        let died_msg = if let Some(reason) = reason.filter(|r| !r.is_empty()) {
+            format!("#SESSION '{}' DIED ({reason}).", removed.name)
         } else {
-            self.tintin_puts(&format!("#SESSION '{}' DIED.", removed.name), None);
+            format!("#SESSION '{}' DIED.", removed.name)
+        };
+        if self.puts_echoing {
+            self.show_in_window(&format!("{died_msg}\r\n"), WIN_MAIN);
         }
 
         self.events.push(EngineEvent::DisconnectSession {
@@ -415,12 +420,19 @@ impl WinTinEngine {
             Some(active) if active == idx => {
                 if self.sessions.is_empty() {
                     self.active_session = None;
-                    self.tintin_puts("#THERE'S NO ACTIVE SESSION NOW.", None);
+                    if self.puts_echoing {
+                        self.show_in_window("#THERE'S NO ACTIVE SESSION NOW.\r\n", WIN_MAIN);
+                    }
                 } else {
                     let next = idx.min(self.sessions.len() - 1);
                     self.active_session = Some(next);
                     let next_name = self.sessions[next].name.clone();
-                    self.tintin_puts(&format!("#SESSION '{next_name}' ACTIVATED."), None);
+                    if self.puts_echoing {
+                        self.show_in_window(
+                            &format!("#SESSION '{next_name}' ACTIVATED.\r\n"),
+                            WIN_MAIN,
+                        );
+                    }
                 }
             }
             Some(active) if active > idx => {
