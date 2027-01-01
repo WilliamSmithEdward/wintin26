@@ -295,6 +295,17 @@ fn gui_charcoal_visuals_are_consistent_and_buttons_never_expand() {
     assert_eq!(vis.widgets.inactive.expansion, 0.0);
     assert_eq!(vis.widgets.hovered.expansion, 0.0);
     assert_eq!(vis.widgets.active.expansion, 0.0);
+    // Uniform corner radius and border stroke width across all widget states.
+    for state in [
+        &vis.widgets.noninteractive,
+        &vis.widgets.inactive,
+        &vis.widgets.hovered,
+        &vis.widgets.active,
+        &vis.widgets.open,
+    ] {
+        assert_eq!(state.corner_radius, egui::CornerRadius::same(5));
+        assert_eq!(state.bg_stroke.width, 1.0);
+    }
     // Unified highlight border color shared across hover, active, dividers, and focus rings.
     assert_eq!(vis.widgets.hovered.bg_stroke.color, pal.highlight_border());
     assert_eq!(vis.widgets.hovered.fg_stroke.color, pal.highlight_border());
@@ -304,6 +315,43 @@ fn gui_charcoal_visuals_are_consistent_and_buttons_never_expand() {
     assert_eq!(vis.widgets.hovered.bg_fill, pal.hover_bg());
     assert_eq!(vis.widgets.active.bg_fill, pal.active_bg());
     assert_eq!(vis.selection.bg_fill, pal.hover_bg());
+
+    // Live geometry check: command input sits cleanly inside viewport with symmetric
+    // left/right padding and never clips against the bottom edge.
+    let mut app = WinTinApp::new_headless();
+    app.settings.show_sidebar = false;
+    app.engine
+        .create_local_session("demo", "127.0.0.1", 4000)
+        .unwrap();
+    app.process_engine_events();
+    app.sync_dock_tabs();
+
+    let mut harness = Harness::builder()
+        .with_size(Vec2::new(1100.0, 720.0))
+        .build_ui_state(
+            |ui, state: &mut WinTinApp| {
+                state.render_ui(ui);
+            },
+            app,
+        );
+    harness.run_steps(3);
+    let input_node = harness
+        .query_by_label("Command input (demo)")
+        .expect("Command input node must exist");
+    let rect = input_node.rect();
+    assert!(rect.min.x >= 12.0, "input left margin too tight: {rect:?}");
+    assert!(
+        (1100.0 - rect.max.x) >= 12.0,
+        "input right margin too tight: {rect:?}"
+    );
+    assert!(
+        (720.0 - rect.max.y) >= 8.0,
+        "input bottom edge clipped: {rect:?}"
+    );
+    assert!(
+        (rect.min.x - (1100.0 - rect.max.x)).abs() <= 4.0,
+        "input left/right margins should be symmetric: {rect:?}"
+    );
 }
 
 #[test]
@@ -343,8 +391,29 @@ fn dry_and_uia_architecture_invariants() {
             );
         }
     }
+    let theme_src = std::fs::read_to_string("src/theme.rs").unwrap();
+    let dock_src = std::fs::read_to_string("src/dock.rs").unwrap();
     let sidebar_src = std::fs::read_to_string("src/sidebar.rs").unwrap();
     let term_src = std::fs::read_to_string("src/terminal_view.rs").unwrap();
+
+    // Even inside theme.rs, `to_egui_visuals` must read strictly from ThemePalette accessors.
+    let visuals_start = theme_src
+        .find("pub fn to_egui_visuals")
+        .expect("to_egui_visuals present");
+    let visuals_end = theme_src[visuals_start..]
+        .find("pub fn apply_style")
+        .expect("apply_style follows to_egui_visuals");
+    let visuals_body = &theme_src[visuals_start..visuals_start + visuals_end];
+    assert!(
+        !visuals_body.contains("Color32::from_rgb") && !visuals_body.contains("Color32::from_rgba"),
+        "to_egui_visuals must only reference ThemePalette accessors, not raw RGB literals"
+    );
+
+    // Every custom clickable chrome widget must set CursorIcon::PointingHand.
+    assert!(theme_src.contains("on_hover_cursor(CursorIcon::PointingHand)"));
+    assert!(dock_src.contains("CursorIcon::PointingHand"));
+    assert!(sidebar_src.contains("on_hover_cursor(egui::CursorIcon::PointingHand)"));
+
     assert!(!sidebar_src.contains("rfd::FileDialog"));
     for (name, src) in [("sidebar.rs", &sidebar_src), ("terminal_view.rs", &term_src)] {
         assert!(
