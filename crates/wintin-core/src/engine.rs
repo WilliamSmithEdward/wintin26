@@ -1577,7 +1577,7 @@ impl WinTinEngine {
     fn write_com_arg_mud(&mut self, command: &str, argument: &str, ses_idx: Option<usize>) {
         let Some(idx) = ses_idx.filter(|&i| i < self.sessions.len()) else {
             self.tintin_puts(
-                "#There's no active session. Use File/Connect to connect to your mud.\n",
+                "#There's no active session. Use File/Connect to connect to your mud.",
                 None,
             );
             return;

@@ -4,8 +4,9 @@
 
 use crate::theme::{primary_button, surface_frame, ThemePalette};
 use egui::{
-    CornerRadius, FontId, Id, Key, Margin, Modifiers, RichText, Stroke, Ui, Vec2,
+    Align2, CornerRadius, FontId, Id, Key, Margin, Modifiers, RichText, Stroke, Ui, Vec2,
 };
+use std::collections::VecDeque;
 use wintin_core::WinTinEngine;
 
 /// Output events emitted by a command input bar.
@@ -26,6 +27,8 @@ pub struct InputBarState {
     pub history_index: Option<usize>,
     pub history_prefix: String,
     pub draft_before_history: String,
+    /// Per-input-bar history fallback (used when offline or before a session is open; index 0 = most recent).
+    pub local_history: VecDeque<String>,
 
     // Tab completion cycling state
     pub tab_matches: Vec<String>,
@@ -46,11 +49,25 @@ impl InputBarState {
         self.tab_base_prefix.clear();
     }
 
-    fn navigate_history(&mut self, engine: &WinTinEngine, ses_idx: Option<usize>, older: bool) {
-        let Some(ses) = ses_idx.and_then(|i| engine.sessions.get(i)) else {
+    fn record_local_history(&mut self, line: &str) {
+        if line.is_empty() {
             return;
+        }
+        if self.local_history.front().map(String::as_str) == Some(line) {
+            return;
+        }
+        if self.local_history.len() >= 100 {
+            self.local_history.pop_back();
+        }
+        self.local_history.push_front(line.to_string());
+    }
+
+    fn navigate_history(&mut self, engine: &WinTinEngine, ses_idx: Option<usize>, older: bool) {
+        let history_slice: Vec<String> = match ses_idx.and_then(|i| engine.sessions.get(i)) {
+            Some(ses) if !ses.history.is_empty() => ses.history.iter().cloned().collect(),
+            _ => self.local_history.iter().cloned().collect(),
         };
-        if ses.history.is_empty() {
+        if history_slice.is_empty() {
             return;
         }
 
@@ -62,8 +79,7 @@ impl InputBarState {
             self.history_prefix = self.text.clone();
         }
 
-        let matching_indices: Vec<usize> = ses
-            .history
+        let matching_indices: Vec<usize> = history_slice
             .iter()
             .enumerate()
             .filter(|(_, h)| self.history_prefix.is_empty() || h.starts_with(&self.history_prefix))
@@ -89,7 +105,7 @@ impl InputBarState {
             if let Some(pos) = next_pos {
                 let real_idx = matching_indices[pos];
                 self.history_index = Some(real_idx);
-                self.text = ses.history[real_idx].clone();
+                self.text = history_slice[real_idx].clone();
             }
         } else if let Some(cur) = self.history_index {
             let cur_pos = matching_indices.iter().position(|&i| i == cur).unwrap_or(0);
@@ -99,7 +115,7 @@ impl InputBarState {
             } else {
                 let real_idx = matching_indices[cur_pos - 1];
                 self.history_index = Some(real_idx);
-                self.text = ses.history[real_idx].clone();
+                self.text = history_slice[real_idx].clone();
             }
         }
     }
@@ -359,8 +375,8 @@ pub fn show_input_bar(
         });
     }
 
-    surface_frame(palette, Margin::symmetric(10, 7)).show(ui, |ui| {
-        ui.horizontal(|ui| {
+    surface_frame(palette, Margin::symmetric(10, 6)).show(ui, |ui| {
+        ui.horizontal_centered(|ui| {
             // Minimal unified charcoal prompt badge.
             let prompt_resp = if password_mode {
                 egui::Frame::new()
@@ -466,6 +482,7 @@ pub fn show_input_bar(
                         .id(input_id)
                         .interactive(!modal_open)
                         .password(password_mode)
+                        .align(Align2::LEFT_CENTER)
                         .font(FontId::monospace(font_size.clamp(12.5, 18.0)))
                         .desired_width(avail_w)
                         .lock_focus(true)
@@ -511,6 +528,11 @@ pub fn show_input_bar(
             }
 
             if let Some(lines) = uia_submitted_lines {
+                if !password_mode {
+                    for l in &lines {
+                        state.record_local_history(l);
+                    }
+                }
                 state.text.clear();
                 state.reset_history_nav();
                 state.reset_tab_cycle();
@@ -526,6 +548,11 @@ pub fn show_input_bar(
                         .map(|l| l.trim_end_matches('\r').to_string())
                         .collect()
                 };
+                if !password_mode {
+                    for l in &lines {
+                        state.record_local_history(l);
+                    }
+                }
                 actions.push(InputBarAction::SubmitLines(lines));
                 state.request_focus = true;
             }

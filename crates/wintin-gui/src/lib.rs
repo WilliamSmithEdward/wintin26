@@ -2,7 +2,6 @@
 //! and automated `egui_kittest` headless GUI & visual snapshot tests.
 
 pub mod app;
-pub mod demo_mud;
 pub mod dialogs;
 pub mod fonts;
 pub mod input_bar;

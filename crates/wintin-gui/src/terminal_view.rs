@@ -226,13 +226,18 @@ pub fn show_terminal_viewport(
         (cw, rh)
     });
     let row_height = (base_height * line_height_mult).ceil();
-    let total_rows = buffer.len();
+    // Exclude trailing empty cursor line(s) created by `\r\n` so the last visible line
+    // sits tightly above the command bar with zero wasted bottom gap.
+    let mut total_rows = buffer.len();
+    while total_rows > 0 && buffer.lines()[total_rows - 1].plain.is_empty() {
+        total_rows -= 1;
+    }
     let outer_rect = ui.available_rect_before_wrap();
     let viewport_h = outer_rect.height().max(row_height);
     let visible_rows_est = ((viewport_h / row_height).floor() as usize).max(1);
     let padding_x = 12.0f32;
     let padding_y = 8.0f32;
-    let bottom_pad = 6.0f32;
+    let bottom_pad = 4.0f32;
 
     // Solid terminal background across the entire viewport.
     ui.painter()

@@ -212,8 +212,8 @@ impl ThemePalette {
         v.menu_corner_radius = CornerRadius::same(6);
         v.window_stroke = Stroke::new(1.0, border);
         v.selection.bg_fill = Self::rgba(self.selection_bg);
-        v.selection.stroke = Stroke::new(1.25, accent);
-        v.text_cursor.stroke = Stroke::new(2.0, fg);
+        v.selection.stroke = Stroke::new(1.0, Color32::from_rgb(104, 104, 114));
+        v.text_cursor.stroke = Stroke::new(1.5, fg);
         v.hyperlink_color = fg;
         v.interact_cursor = Some(CursorIcon::PointingHand);
 
@@ -337,6 +337,6 @@ pub fn chip(ui: &mut Ui, text: &str, color: Color32, palette: &ThemePalette) {
         .corner_radius(CornerRadius::same(4))
         .inner_margin(Margin::symmetric(6, 2))
         .show(ui, |ui| {
-            ui.label(RichText::new(text).small().monospace().color(color));
+            ui.label(RichText::new(text).small().color(color));
         });
 }

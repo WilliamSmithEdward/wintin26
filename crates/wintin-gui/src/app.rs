@@ -2,7 +2,6 @@
 //! charcoal chrome, multi-tab and detachable multi-window sessions, bottom-anchored
 //! virtualized terminal viewports, per-session UIA automation nodes, and modals.
 
-use crate::demo_mud::spawn_demo_mud_server;
 use crate::dialogs::{show_active_modal, ActiveModal, DialogAction, ModalState, SettingsTab};
 use crate::fonts::configure_fonts;
 use crate::input_bar::{show_input_bar, InputBarAction, InputBarState};
@@ -10,14 +9,16 @@ use crate::panels::{show_inspector_drawer, InspectorAction, InspectorState, Insp
 use crate::sound::SoundPlayer;
 use crate::storage::{AppSettings, LaunchSpec};
 use crate::terminal_view::{show_terminal_viewport, TerminalAction, TerminalViewState};
-use crate::theme::{apply_style, chip, secondary_button, surface_frame, ThemePalette};
+use crate::theme::{
+    apply_style, chip, primary_button, secondary_button, surface_frame, ThemePalette,
+};
 use egui::{
     Color32, Context, CornerRadius, Id, Key, Margin, Modifiers, RichText, Sense, Stroke, Ui, Vec2,
     ViewportBuilder, ViewportId,
 };
 use std::collections::{BTreeSet, HashMap};
 use std::sync::mpsc::{Receiver, Sender};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 use wintin_core::msp::{resolve_safe_sound_path, MspAction};
 use wintin_core::telnet::{net_channel, NetMessage, TcpTransport};
 use wintin_core::{EngineEvent, ScreenBuffer, WinTinEngine, WIN_DEBUG, WIN_INPUT, WIN_MAIN};
@@ -44,7 +45,7 @@ pub struct WinTinApp {
     pub modal_state: ModalState,
 
     pub persist_settings: bool,
-    pub fixed_clock_override: Option<String>,
+    pub headless_mode: bool,
     pub quit_requested: bool,
 
     status_toast: Option<(String, Instant)>,
@@ -89,7 +90,7 @@ impl WinTinApp {
         let settings = AppSettings::default();
         let mut app = Self::build_core(settings, false, None);
         app.sound = SoundPlayer::headless();
-        app.fixed_clock_override = Some("12:34:56".to_string());
+        app.headless_mode = true;
         app.engine.cmd_version();
         app.process_engine_events();
         app
@@ -106,13 +107,7 @@ impl WinTinApp {
 
         let (net_tx, net_rx) = net_channel();
         let num_wins = engine.windows.len();
-        let mut modal_state = ModalState::default();
-        modal_state.connect_host = settings.last_host.clone();
-        modal_state.connect_port = settings
-            .last_port
-            .filter(|&p| p > 0)
-            .map(|p| p.to_string())
-            .unwrap_or_default();
+        let modal_state = ModalState::default();
 
         Self {
             engine,
@@ -129,7 +124,7 @@ impl WinTinApp {
             inspector_state: InspectorState::default(),
             modal_state,
             persist_settings,
-            fixed_clock_override: None,
+            headless_mode: false,
             quit_requested: false,
             status_toast: None,
             last_visible_rows: 30,
@@ -201,7 +196,7 @@ impl WinTinApp {
             }
         }
 
-        if self.fixed_clock_override.is_none() {
+        if !self.headless_mode {
             self.engine.tick_now();
             self.process_engine_events();
         }
@@ -363,25 +358,6 @@ impl WinTinApp {
             }
             Err(err) => {
                 self.engine.tintin_puts(&err, None);
-            }
-        }
-    }
-
-    pub fn launch_demo_mud(&mut self) {
-        match spawn_demo_mud_server() {
-            Ok(port) => {
-                let mut spec = self.settings.quick_launch(
-                    "demo".to_string(),
-                    "127.0.0.1".to_string(),
-                    port,
-                    false,
-                );
-                spec.display_title = "Demo MUD".to_string();
-                self.launch_spec(spec);
-            }
-            Err(err) => {
-                self.engine
-                    .tintin_puts(&format!("#Failed to start demo MUD: {err}"), None);
             }
         }
     }
@@ -576,45 +552,56 @@ impl WinTinApp {
                 let win_id = self.active_window_tab.min(self.engine.windows.len() - 1);
                 let showing_session = win_id == WIN_MAIN && active_docked_idx.is_some();
 
-                let (term_actions, visible_rows) = if let (true, Some(ses_idx), Some(ses_id)) =
-                    (showing_session, active_docked_idx, active_ses_id)
-                {
-                    let mut view_state = self
-                        .session_terminal_states
-                        .remove(&ses_id)
-                        .unwrap_or_default();
-                    let salt = format!("term_ses_{ses_id}");
-                    let res = show_terminal_viewport(
-                        ui,
-                        &salt,
-                        &self.engine.sessions[ses_idx].buffer,
-                        &mut view_state,
-                        &self.palette,
-                        self.settings.font_size,
-                        self.settings.line_height_mult,
-                        self.settings.raw_ansi_mode,
-                    );
-                    self.session_terminal_states.insert(ses_id, view_state);
-                    expose_session_uia_nodes(ui, &self.engine, ses_idx, &salt);
-                    res
+                if win_id == WIN_MAIN && active_docked_idx.is_none() {
+                    self.show_welcome_view(ui);
+                    expose_console_uia_node(ui, &self.engine.windows[WIN_MAIN].buffer, "welcome");
                 } else {
-                    let salt = format!("term_win_{win_id}");
-                    let res = show_terminal_viewport(
-                        ui,
-                        &salt,
-                        &self.engine.windows[win_id].buffer,
-                        &mut self.terminal_states[win_id],
-                        &self.palette,
-                        self.settings.font_size,
-                        self.settings.line_height_mult,
-                        self.settings.raw_ansi_mode,
-                    );
-                    expose_console_uia_node(ui, &self.engine.windows[win_id].buffer, &salt);
-                    res
-                };
+                    let (term_actions, visible_rows) = if let (true, Some(ses_idx), Some(ses_id)) =
+                        (showing_session, active_docked_idx, active_ses_id)
+                    {
+                        let mut view_state = self
+                            .session_terminal_states
+                            .remove(&ses_id)
+                            .unwrap_or_default();
+                        let salt = format!("term_ses_{ses_id}");
+                        let res = show_terminal_viewport(
+                            ui,
+                            &salt,
+                            &self.engine.sessions[ses_idx].buffer,
+                            &mut view_state,
+                            &self.palette,
+                            self.settings.font_size,
+                            self.settings.line_height_mult,
+                            self.settings.raw_ansi_mode,
+                        );
+                        self.session_terminal_states.insert(ses_id, view_state);
+                        expose_session_uia_nodes(ui, &self.engine, ses_idx, &salt);
+                        res
+                    } else {
+                        let salt = format!("term_win_{win_id}");
+                        let res = show_terminal_viewport(
+                            ui,
+                            &salt,
+                            &self.engine.windows[win_id].buffer,
+                            &mut self.terminal_states[win_id],
+                            &self.palette,
+                            self.settings.font_size,
+                            self.settings.line_height_mult,
+                            self.settings.raw_ansi_mode,
+                        );
+                        expose_console_uia_node(ui, &self.engine.windows[win_id].buffer, &salt);
+                        res
+                    };
 
-                self.last_visible_rows = visible_rows;
-                self.handle_terminal_actions(&ctx, active_docked_idx, win_id, modal_open, term_actions);
+                    self.last_visible_rows = visible_rows;
+                    self.handle_terminal_actions(
+                        &ctx,
+                        active_docked_idx,
+                        win_id,
+                        modal_open,
+                        term_actions,
+                    );
+                }
             });
 
         // 6. Active Modal Dialog
@@ -624,10 +611,6 @@ impl WinTinApp {
             match act {
                 DialogAction::Launch(spec) => {
                     self.launch_spec(spec);
-                }
-                DialogAction::LaunchDemoMud => {
-                    self.launch_demo_mud();
-                    self.active_input_state_mut().request_focus = true;
                 }
                 DialogAction::SettingsChanged { reload_fonts } => {
                     self.palette = self.settings.effective_palette();
@@ -1054,11 +1037,7 @@ impl WinTinApp {
         });
 
         if open_connect {
-            if self.modal_state.active == Some(ActiveModal::Connect) {
-                self.modal_state.connect_focus_host = true;
-            } else {
-                self.modal_state.open_connect(&self.settings);
-            }
+            self.modal_state.open_connect(&self.settings);
         }
         if toggle_inspector {
             self.settings.show_inspector = !self.settings.show_inspector;
@@ -1115,21 +1094,11 @@ impl WinTinApp {
             let mut quick_launch: Option<LaunchSpec> = None;
 
             ui.menu_button("File", |ui| {
-            if !self.settings.profiles.is_empty() {
-                ui.menu_button("Quick Connect", |ui| {
-                    for prof in &self.settings.profiles {
-                        if prof.characters.is_empty() {
-                            if ui.button(&prof.name).clicked() {
-                                quick_launch =
-                                    Some(prof.resolve_launch(&self.settings.global, None, false));
-                                ui.close();
-                            }
-                        } else {
-                            ui.menu_button(&prof.name, |ui| {
-                                if ui
-                                    .button(format!("{} ({}:{})", prof.name, prof.host, prof.port))
-                                    .clicked()
-                                {
+                if !self.settings.profiles.is_empty() {
+                    ui.menu_button("Connect", |ui| {
+                        for prof in &self.settings.profiles {
+                            if prof.characters.is_empty() {
+                                if ui.button(&prof.name).clicked() {
                                     quick_launch = Some(prof.resolve_launch(
                                         &self.settings.global,
                                         None,
@@ -1137,41 +1106,45 @@ impl WinTinApp {
                                     ));
                                     ui.close();
                                 }
-                                ui.separator();
-                                for (c_idx, ch) in prof.characters.iter().enumerate() {
-                                    if ui.button(&ch.name).clicked() {
+                            } else {
+                                ui.menu_button(&prof.name, |ui| {
+                                    if ui
+                                        .button(format!("{} ({}:{})", prof.name, prof.host, prof.port))
+                                        .clicked()
+                                    {
                                         quick_launch = Some(prof.resolve_launch(
                                             &self.settings.global,
-                                            Some(c_idx),
+                                            None,
                                             false,
                                         ));
                                         ui.close();
                                     }
-                                    if ui.button(format!("{} (New Window)", ch.name)).clicked() {
-                                        quick_launch = Some(prof.resolve_launch(
-                                            &self.settings.global,
-                                            Some(c_idx),
-                                            true,
-                                        ));
-                                        ui.close();
+                                    ui.separator();
+                                    for (c_idx, ch) in prof.characters.iter().enumerate() {
+                                        if ui.button(&ch.name).clicked() {
+                                            quick_launch = Some(prof.resolve_launch(
+                                                &self.settings.global,
+                                                Some(c_idx),
+                                                false,
+                                            ));
+                                            ui.close();
+                                        }
+                                        if ui.button(format!("{} (New Window)", ch.name)).clicked() {
+                                            quick_launch = Some(prof.resolve_launch(
+                                                &self.settings.global,
+                                                Some(c_idx),
+                                                true,
+                                            ));
+                                            ui.close();
+                                        }
                                     }
-                                }
-                            });
+                                });
+                            }
                         }
-                    }
-                });
-                ui.separator();
-            }
-                if ui.button("Connect...   Ctrl+K").clicked() {
+                    });
+                }
+                if ui.button("Profiles & Scripts...   Ctrl+K").clicked() {
                     self.modal_state.open_connect(&self.settings);
-                    ui.close();
-                }
-                if ui.button("Profiles & Characters...").clicked() {
-                    self.modal_state.open_profiles(&self.settings);
-                    ui.close();
-                }
-                if ui.button("Demo MUD").clicked() {
-                    self.launch_demo_mud();
                     ui.close();
                 }
                 ui.separator();
@@ -1412,45 +1385,30 @@ impl WinTinApp {
                 })
                 .collect();
 
-            if docked_sessions.is_empty() {
-                let active = self.active_window_tab == WIN_MAIN;
+            for (_idx, ses_id, name, tab_label, is_active, unread) in docked_sessions {
+                let close_name = name.clone();
+                let click_name = name.clone();
                 self.tab_pill(
                     ui,
-                    active,
-                    Some(self.palette.muted_fg()),
-                    "Console",
-                    0,
-                    false,
-                    None,
-                    |app| app.active_window_tab = WIN_MAIN,
-                    |_| {},
-                );
-            } else {
-                for (_idx, ses_id, name, tab_label, is_active, unread) in docked_sessions {
-                    let close_name = name.clone();
-                    let click_name = name.clone();
-                    self.tab_pill(
-                        ui,
-                        is_active,
-                        Some(self.palette.success()),
-                        &tab_label,
-                        unread,
-                        true,
-                        Some(ses_id),
-                        move |app| {
-                            app.active_window_tab = WIN_MAIN;
-                            if app.engine.active_session_name() != Some(click_name.as_str()) {
-                                app.engine.activate_session(&click_name);
-                                app.process_engine_events();
-                            }
-                        },
-                        move |app| {
-                            app.engine
-                                .handle_session_closed(&close_name, Some("Closed by user"));
+                    is_active,
+                    Some(self.palette.success()),
+                    &tab_label,
+                    unread,
+                    true,
+                    Some(ses_id),
+                    move |app| {
+                        app.active_window_tab = WIN_MAIN;
+                        if app.engine.active_session_name() != Some(click_name.as_str()) {
+                            app.engine.activate_session(&click_name);
                             app.process_engine_events();
-                        },
-                    );
-                }
+                        }
+                    },
+                    move |app| {
+                        app.engine
+                            .handle_session_closed(&close_name, Some("Closed by user"));
+                        app.process_engine_events();
+                    },
+                );
             }
 
             // Detached sessions indicator chips (click to dock back into main window)
@@ -1608,8 +1566,54 @@ impl WinTinApp {
         }
     }
 
+    fn show_welcome_view(&mut self, ui: &mut Ui) {
+        let outer = ui.available_rect_before_wrap();
+        ui.painter()
+            .rect_filled(outer, 0.0, self.palette.terminal_bg());
+
+        let box_w = 460.0f32.min(outer.width() - 48.0).max(260.0);
+        let box_h = 270.0f32;
+        let top_y = (outer.min.y + (outer.height() - box_h) * 0.42).max(outer.min.y + 24.0);
+        let left_x = outer.center().x - box_w * 0.5;
+        let rect = egui::Rect::from_min_size(egui::pos2(left_x, top_y), Vec2::new(box_w, box_h));
+
+        ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+            ui.heading("WinTin26");
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("MUD client ported from WinTin 95 (wintin.org) and TinTin++.")
+                    .color(self.palette.muted_fg()),
+            );
+            ui.add_space(16.0);
+
+            if ui.add(primary_button("Connect", &self.palette)).clicked() {
+                self.modal_state.open_connect(&self.settings);
+            }
+
+            ui.add_space(18.0);
+            egui::Grid::new("welcome_hints_grid")
+                .num_columns(2)
+                .spacing([20.0, 7.0])
+                .show(ui, |ui| {
+                    let rows = [
+                        ("Ctrl+K", "Open profiles and connect"),
+                        ("#ses name host port", "Connect from the input bar"),
+                        ("Ctrl+D", "Open definitions, BPP, debug, and path"),
+                        ("Ctrl+F", "Search output"),
+                        ("Up / Down", "Cycle command history"),
+                        ("Numpad 8 2 4 6 + -", "Move N, S, W, E, down, up"),
+                    ];
+                    for (key, desc) in rows {
+                        ui.label(RichText::new(key).color(self.palette.terminal_fg()));
+                        ui.label(RichText::new(desc).color(self.palette.muted_fg()));
+                        ui.end_row();
+                    }
+                });
+        });
+    }
+
     fn show_status_bar(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
+        ui.horizontal_centered(|ui| {
             if let Some(idx) = self.active_docked_session_index() {
                 let ses = &self.engine.sessions[idx];
                 let (r, _) = ui.allocate_exact_size(Vec2::new(8.0, 8.0), Sense::hover());
@@ -1652,18 +1656,6 @@ impl WinTinApp {
             }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let clock_str = self
-                    .fixed_clock_override
-                    .clone()
-                    .unwrap_or_else(format_local_hms);
-                ui.label(
-                    RichText::new(clock_str)
-                        .small()
-                        .monospace()
-                        .color(self.palette.muted_fg()),
-                );
-
-                ui.separator();
                 let line_count = self.active_buffer().len();
                 ui.label(
                     RichText::new(format!("{line_count} lines"))
@@ -1818,16 +1810,4 @@ fn apply_settings_to_engine(settings: &AppSettings, engine: &mut WinTinEngine) {
     for ses in &mut engine.sessions {
         ses.buffer.set_max_lines(settings.max_scrollback_lines);
     }
-}
-
-fn format_local_hms() -> String {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let day_secs = secs % 86_400;
-    let h = day_secs / 3600;
-    let m = (day_secs % 3600) / 60;
-    let s = day_secs % 60;
-    format!("{h:02}:{m:02}:{s:02} UTC")
 }

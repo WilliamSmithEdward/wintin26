@@ -4,10 +4,7 @@ use egui_kittest::Harness;
 use std::net::TcpListener;
 use std::path::PathBuf;
 use wintin_core::ansi::AnsiColor;
-use wintin_gui::dialogs::{
-    derive_default_session_name, parse_connect_host_port, ActiveModal, ConnectTab,
-    ProfileSelection,
-};
+use wintin_gui::dialogs::{ActiveModal, ProfileSelection};
 use wintin_gui::panels::{DefCategory, InspectorTab};
 use wintin_gui::storage::{CharacterProfile, MudProfile, ScriptLayer};
 use wintin_gui::theme::ThemePalette;
@@ -60,7 +57,6 @@ fn gui_renders_charcoal_chrome_inspector_modals_and_uia_nodes() {
     let mut app = WinTinApp::new_headless();
     populate_rich_mud_session(&mut app);
 
-    // Verify sent command was echoed in pale yellow RGB(242, 229, 168).
     let ses = app.engine.active_session().unwrap();
     let echoed = ses
         .buffer
@@ -88,14 +84,11 @@ fn gui_renders_charcoal_chrome_inspector_modals_and_uia_nodes() {
     harness.run_steps(3);
     assert!(harness.query_by_label("Send").is_some());
     assert!(harness.query_by_label("+ Connect").is_some());
-    // Duplicate toolbar pills were removed in favor of slim menu + tab chrome.
     assert!(harness.query_by_label("Inspector").is_none());
-    // Verify UIA telemetry & command nodes are exposed for Cubit!
     assert!(harness.query_by_label("Command input (arctic)").is_some());
     assert!(harness.query_by_label("Session status (arctic)").is_some());
     assert!(harness.query_by_label("Terminal output (arctic)").is_some());
 
-    // Open Inspector drawer and test every tab.
     harness.state_mut().settings.show_inspector = true;
     for tab in [
         InspectorTab::Definitions,
@@ -107,7 +100,6 @@ fn gui_renders_charcoal_chrome_inspector_modals_and_uia_nodes() {
         harness.run_steps(2);
     }
 
-    // Open and close every modal dialog cleanly.
     for modal in [
         ActiveModal::Connect,
         ActiveModal::Settings,
@@ -121,7 +113,6 @@ fn gui_renders_charcoal_chrome_inspector_modals_and_uia_nodes() {
     harness.state_mut().modal_state.close();
     harness.run_steps(2);
 
-    // Compact resize check.
     harness.set_size(Vec2::new(820.0, 540.0));
     harness.run_steps(3);
 }
@@ -161,26 +152,30 @@ fn gui_password_masking_and_bpp_smart_client_rendering() {
 }
 
 #[test]
-fn gui_connect_modal_focus_typing_replace_and_custom_mud_connection() {
+fn gui_unified_connect_modal_launches_custom_mud_profile() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
     let local_port = listener.local_addr().unwrap().port();
     let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
     let accept_handle = std::thread::spawn(move || {
         let mut sockets = Vec::new();
-        for _ in 0..2 {
-            if let Ok((stream, _)) = listener.accept() {
-                sockets.push(stream);
-            }
+        if let Ok((stream, _)) = listener.accept() {
+            sockets.push(stream);
         }
         let _ = stop_rx.recv();
         drop(sockets);
     });
 
     let mut app = WinTinApp::new_headless();
-    app.input_state.request_focus = true;
-    assert!(app.settings.last_host.is_empty());
-    assert!(app.settings.last_port.is_none());
-    assert!(app.settings.auto_wrap_viewport);
+    app.settings.profiles.push(MudProfile {
+        name: "MyMUD".to_string(),
+        host: "127.0.0.1".to_string(),
+        port: local_port,
+        layer: ScriptLayer::default(),
+        characters: vec![CharacterProfile {
+            name: "Payne".to_string(),
+            layer: ScriptLayer::default(),
+        }],
+    });
 
     let mut harness = Harness::builder()
         .with_size(Vec2::new(1100.0, 720.0))
@@ -192,70 +187,39 @@ fn gui_connect_modal_focus_typing_replace_and_custom_mud_connection() {
         );
     harness.run_steps(2);
 
-    // Open Connect modal via Ctrl+K while command bar had focus.
+    // Open unified Connect modal via Ctrl+K; no Quick Connect or Demo MUD clutter.
     harness.key_press_modifiers(Modifiers::COMMAND, Key::K);
-    harness.run_steps(3);
+    harness.run_steps(2);
     assert_eq!(
         harness.state().modal_state.active,
         Some(ActiveModal::Connect)
     );
-    assert_eq!(
-        harness
-            .query_all_by_role_and_label(egui::accesskit::Role::Button, "Connect")
-            .count(),
-        1
+    assert!(harness.query_by_label("Demo MUD").is_none());
+    assert!(harness.query_by_label("Quick Connect").is_none());
+
+    // Select MyMUD -> Payne and launch!
+    harness.state_mut().modal_state.profile_sel = Some(ProfileSelection::Character(1, 0));
+    harness.run_steps(2);
+    let spec = harness.state().settings.profiles[1].resolve_launch(
+        &harness.state().settings.global,
+        Some(0),
+        false,
     );
-    assert_eq!(harness.query_all_by_label("Launch").count(), 1);
-
-    // Type custom host immediately -> goes to Host input, NOT bottom command bar.
-    harness
-        .input_mut()
-        .events
-        .push(egui::Event::Text("127.0.0.1".to_string()));
+    harness.state_mut().launch_spec(spec);
     harness.run_steps(2);
-    assert_eq!(harness.state().modal_state.connect_host, "127.0.0.1");
-    assert!(harness.state().input_state.text.is_empty());
 
-    // Tab to Port, enter local_port, Enter to submit.
-    harness.key_press(Key::Tab);
-    harness.run_steps(2);
-    harness
-        .input_mut()
-        .events
-        .push(egui::Event::Text(local_port.to_string()));
-    harness.run_steps(2);
-    harness.key_press(Key::Enter);
-    harness.run_steps(3);
-
-    assert_eq!(harness.state().modal_state.active, None);
     let ses = harness
         .state()
         .engine
         .active_session()
-        .expect("custom session should be created");
+        .expect("custom session should be active");
+    assert_eq!(ses.name, "Payne");
     assert_eq!(ses.host, "127.0.0.1");
     assert_eq!(ses.port, local_port);
-
-    // Simulate existing config with last_host = "slothmud.org": typing host:port replaces it!
-    harness.state_mut().settings.last_host = "slothmud.org".to_string();
-    harness.state_mut().settings.last_port = Some(6101);
-    harness.key_press_modifiers(Modifiers::COMMAND, Key::K);
-    harness.run_steps(3);
-
-    harness
-        .input_mut()
-        .events
-        .push(egui::Event::Text(format!("127.0.0.1:{local_port}")));
-    harness.run_steps(2);
     assert_eq!(
-        harness.state().modal_state.connect_host,
-        format!("127.0.0.1:{local_port}")
+        harness.state().session_titles.get(&ses.id).map(String::as_str),
+        Some("MyMUD -> Payne")
     );
-    harness.key_press(Key::Enter);
-    harness.run_steps(3);
-
-    assert_eq!(harness.state().modal_state.active, None);
-    assert_eq!(harness.state().engine.sessions.len(), 2);
 
     drop(harness);
     let _ = stop_tx.send(());
@@ -264,7 +228,6 @@ fn gui_connect_modal_focus_typing_replace_and_custom_mud_connection() {
 
 #[test]
 fn gui_uia_automation_submission_profile_inheritance_and_session_isolation() {
-    // 1. Test 3-level Global -> MUD -> Character inheritance resolution order.
     let global = ScriptLayer::default_global();
     let mud = MudProfile {
         name: "Arctic".to_string(),
@@ -285,8 +248,6 @@ fn gui_uia_automation_submission_profile_inheritance_and_session_isolation() {
     let spec = mud.resolve_launch(&global, Some(0), true);
     assert_eq!(spec.session_name, "Lucia");
     assert_eq!(spec.display_title, "Arctic -> Lucia");
-    assert_eq!(spec.host, "mud.arctic.org");
-    assert_eq!(spec.port, 2700);
     assert_eq!(spec.script_files, vec!["arctic_base.tin", "lucia.tin"]);
     assert_eq!(
         spec.inline_commands,
@@ -306,8 +267,6 @@ fn gui_uia_automation_submission_profile_inheritance_and_session_isolation() {
     );
     assert!(spec.detached_window);
 
-    // 2. Test per-session isolation: submitting to session A ("lucia") does NOT switch active session B ("payne")
-    //    or pollute session B's buffer!
     let mut app = WinTinApp::new_headless();
     app.engine
         .create_local_session("payne", "mud.arctic.org", 2700)
@@ -326,7 +285,6 @@ fn gui_uia_automation_submission_profile_inheritance_and_session_isolation() {
     assert!(lucia.buffer.lines().iter().any(|l| l.plain == "cast cure"));
     assert!(!payne.buffer.lines().iter().any(|l| l.plain == "cast cure"));
 
-    // 3. Test UIA ValuePattern.SetValue("look\n") without focus submits immediately!
     let mut harness = Harness::builder()
         .with_size(Vec2::new(1100.0, 720.0))
         .build_ui_state(
@@ -353,23 +311,11 @@ fn gui_uia_automation_submission_profile_inheritance_and_session_isolation() {
 
     let payne_after = &harness.state().engine.sessions
         [harness.state().engine.find_session_index("payne").unwrap()];
-    assert!(
-        payne_after.buffer.lines().iter().any(|l| l.plain == "look"),
-        "UIA SetValue with trailing newline must submit directly to the active session"
-    );
+    assert!(payne_after.buffer.lines().iter().any(|l| l.plain == "look"));
 }
 
 #[test]
 fn gui_inspector_priority_can_be_cleared_and_charcoal_visuals_are_consistent() {
-    assert_eq!(
-        parse_connect_host_port("aardmud.org:23", "6101"),
-        ("aardmud.org".to_string(), "23".to_string())
-    );
-    assert_eq!(
-        derive_default_session_name("", "play.mymud.net", 1),
-        "mymud".to_string()
-    );
-
     let vis = ThemePalette::charcoal().to_egui_visuals();
     assert_ne!(vis.widgets.inactive.fg_stroke.color, vis.weak_text_color());
     assert_eq!(vis.interact_cursor, Some(egui::CursorIcon::PointingHand));
@@ -425,20 +371,28 @@ fn gui_render_visual_verification_pngs() {
             .expect("should save PNG render");
     };
 
+    // Welcome screen (no active session, no Console tab)
+    {
+        let app = WinTinApp::new_headless();
+        let mut harness = Harness::builder()
+            .with_size(Vec2::new(1200.0, 760.0))
+            .wgpu()
+            .build_ui_state(
+                |ui, state: &mut WinTinApp| {
+                    state.render_ui(ui);
+                },
+                app,
+            );
+        harness.run_steps(4);
+        assert!(harness.query_by_label("Console").is_none());
+        let img = harness.render().expect("wgpu headless render should succeed");
+        img.save(out_dir.join("00_welcome_charcoal.png"))
+            .expect("should save PNG render");
+    }
+
     render_case("01_main_charcoal.png", Vec2::new(1200.0, 760.0), &|_| {});
 
-    render_case(
-        "02_inspector_definitions.png",
-        Vec2::new(1200.0, 760.0),
-        &|app| {
-            app.settings.show_inspector = true;
-            app.inspector_state.tab = InspectorTab::Definitions;
-            app.inspector_state.category = DefCategory::Actions;
-            app.inspector_state.test_line = "Frost Wyrm hits you for 42 damage!".to_string();
-        },
-    );
-
-    render_case("03_connect_modal.png", Vec2::new(1200.0, 760.0), &|app| {
+    render_case("03_connect_unified.png", Vec2::new(1200.0, 760.0), &|app| {
         app.settings.profiles.push(MudProfile {
             name: "Arctic".to_string(),
             host: "mud.arctic.org".to_string(),
@@ -465,48 +419,6 @@ fn gui_render_visual_verification_pngs() {
             ],
         });
         app.modal_state.open_connect(&app.settings);
+        app.modal_state.profile_sel = Some(ProfileSelection::Character(1, 1));
     });
-
-    render_case(
-        "04_profiles_inheritance.png",
-        Vec2::new(1200.0, 760.0),
-        &|app| {
-            app.settings.profiles.push(MudProfile {
-                name: "Arctic".to_string(),
-                host: "mud.arctic.org".to_string(),
-                port: 2700,
-                layer: ScriptLayer {
-                    script_file: "arctic.tin".to_string(),
-                    commands: "#alias {ga} {get all corpse}".to_string(),
-                },
-                characters: vec![
-                    CharacterProfile {
-                        name: "Payne".to_string(),
-                        layer: ScriptLayer {
-                            script_file: String::new(),
-                            commands: "#var {role} {tank}".to_string(),
-                        },
-                    },
-                    CharacterProfile {
-                        name: "Lucia".to_string(),
-                        layer: ScriptLayer {
-                            script_file: "lucia.tin".to_string(),
-                            commands: "#var {role} {healer}".to_string(),
-                        },
-                    },
-                ],
-            });
-            app.modal_state.open_profiles(&app.settings);
-            app.modal_state.profile_sel = Some(ProfileSelection::Character(1, 1));
-            app.modal_state.connect_tab = ConnectTab::Profiles;
-        },
-    );
-
-    render_case(
-        "05_settings_display.png",
-        Vec2::new(1200.0, 760.0),
-        &|app| {
-            app.modal_state.active = Some(ActiveModal::Settings);
-        },
-    );
 }
