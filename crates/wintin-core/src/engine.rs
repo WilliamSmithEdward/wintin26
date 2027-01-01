@@ -68,6 +68,13 @@ impl OutputWindow {
     }
 }
 
+/// Soft pale yellow ANSI SGR for locally echoed user commands.
+const USER_INPUT_ECHO_ANSI: &str = "\x1b[38;2;242;229;168m";
+/// Soft pale orange ANSI SGR for commands sent by triggered `#action` rules.
+const ACTION_ECHO_ANSI: &str = "\x1b[38;2;245;190;142m";
+/// WinTin revert-to-previous-color SGR sequence.
+const ECHO_RESET_ANSI: &str = "\x1b[99m";
+
 /// Side-effect events emitted by `WinTinEngine` for the host/GUI/network layer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EngineEvent {
@@ -148,6 +155,8 @@ pub struct WinTinEngine {
 
     action_vars: ActionVars,
     in_mud_line: bool,
+    in_action_depth: usize,
+    action_echo_ses_id: Option<u64>,
     pending_action_echoes: Vec<String>,
     return_flag: bool,
     parse_depth: usize,
@@ -196,6 +205,8 @@ impl WinTinEngine {
             prev_command: String::new(),
             action_vars: ActionVars::default(),
             in_mud_line: false,
+            in_action_depth: 0,
+            action_echo_ses_id: None,
             pending_action_echoes: Vec::new(),
             return_flag: true,
             parse_depth: 0,
@@ -453,7 +464,7 @@ impl WinTinEngine {
             let echoed = if command.is_empty() {
                 "\r\n".to_string()
             } else {
-                format!("\x1b[38;2;242;229;168m{command}\x1b[99m\r\n")
+                format!("{USER_INPUT_ECHO_ANSI}{command}{ECHO_RESET_ANSI}\r\n")
             };
             if self.splitting {
                 self.show_in_window(&format!("{echoed}> "), WIN_INPUT);
@@ -896,10 +907,20 @@ impl WinTinEngine {
 
         // Pre-substitution actions (when `!presub`).
         if !self.config.presub && !self.sessions[ses_idx].ignore {
+            let prev_in_mud = self.in_mud_line;
+            let prev_echo_ses = self.action_echo_ses_id;
             self.in_mud_line = true;
+            self.action_echo_ses_id = Some(ses_id);
             self.check_all_actions(&plain, Some(ses_idx));
-            self.in_mud_line = false;
-            ses_idx = self.find_session_by_id(ses_id)?;
+            self.in_mud_line = prev_in_mud;
+            self.action_echo_ses_id = prev_echo_ses;
+            ses_idx = match self.find_session_by_id(ses_id) {
+                Some(i) => i,
+                None => {
+                    self.pending_action_echoes.clear();
+                    return None;
+                }
+            };
         }
 
         // Substitutes & Gags (when `!togglesubs` and session has substitutes).
@@ -938,10 +959,20 @@ impl WinTinEngine {
 
         // Post-substitution actions (when `presub`).
         if self.config.presub && !self.sessions[ses_idx].ignore {
+            let prev_in_mud = self.in_mud_line;
+            let prev_echo_ses = self.action_echo_ses_id;
             self.in_mud_line = true;
+            self.action_echo_ses_id = Some(ses_id);
             self.check_all_actions(&plain, Some(ses_idx));
-            self.in_mud_line = false;
-            ses_idx = self.find_session_by_id(ses_id)?;
+            self.in_mud_line = prev_in_mud;
+            self.action_echo_ses_id = prev_echo_ses;
+            ses_idx = match self.find_session_by_id(ses_id) {
+                Some(i) => i,
+                None => {
+                    self.pending_action_echoes.clear();
+                    return None;
+                }
+            };
         }
 
         // `#highlight` — zero-clone O(1) swap of `highs` and `myvars`.
@@ -1140,29 +1171,15 @@ impl WinTinEngine {
             if let Some((left, right, expanded, caps)) = matched_info {
                 apply_captures(line, &expanded, &left, &caps, &mut self.action_vars);
                 let cmd = self.prepare_actionalias(&right, cur_ses_idx);
-                let trimmed_cmd = cmd.trim();
-                let is_silent_nop = trimmed_cmd
-                    .strip_prefix(self.config.tintin_char)
-                    .is_some_and(|rest| {
-                        let word = rest.split_whitespace().next().unwrap_or("");
-                        word.eq_ignore_ascii_case("nop")
-                    });
-                if !trimmed_cmd.is_empty() && !is_silent_nop {
-                    // Soft pale orange echo for triggered `#action` commands (mirrors pale yellow user input).
-                    let orange_echo = format!("\x1b[38;2;245;190;142m{cmd}\x1b[99m");
-                    if self.in_mud_line {
-                        self.pending_action_echoes.push(orange_echo);
-                    } else {
-                        self.echo_main(&format!("{orange_echo}\r\n"), cur_ses_idx);
-                    }
-                }
                 if self.config.echo && cur_ses_idx == self.active_session {
                     self.tintin_debug(
                         &format!("action: {{{left}}} {{{cmd}}} triggered by {line}"),
                         cur_ses_idx,
                     );
                 }
+                self.in_action_depth += 1;
                 self.parse_input(&cmd, cur_ses_idx);
+                self.in_action_depth -= 1;
 
                 // If the action list was mutated (e.g. `#unaction` or `#zap`), verify node survival.
                 let new_ses_idx = match ses_id {
@@ -1686,10 +1703,24 @@ impl WinTinEngine {
 
     fn write_line_mud(&mut self, line: &str, ses_idx: usize) {
         if let Some(ses) = self.sessions.get(ses_idx) {
+            let ses_name = ses.name.clone();
+            let ses_id = ses.id;
+            let is_password = ses.hide_input;
             self.events.push(EngineEvent::SendLine {
-                session_name: ses.name.clone(),
+                session_name: ses_name,
                 line: line.to_string(),
             });
+            // Echo commands actually sent to the MUD by triggered `#action` rules in soft
+            // pale orange (skips password prompts and silent `#var`/`#if`/`#panel` triggers).
+            if self.in_action_depth > 0 && !is_password && !line.trim().is_empty() {
+                let orange_echo = format!("{ACTION_ECHO_ANSI}{line}{ECHO_RESET_ANSI}");
+                if self.in_mud_line && self.action_echo_ses_id == Some(ses_id) {
+                    self.pending_action_echoes.push(orange_echo);
+                } else {
+                    self.echo_main(&format!("{orange_echo}\r\n"), Some(ses_idx));
+                    self.sessions[ses_idx].prompt_unterminated = false;
+                }
+            }
         }
     }
 

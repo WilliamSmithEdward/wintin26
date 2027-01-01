@@ -704,11 +704,12 @@ fn paint_terminal_line(
     galley_cache: &mut HashMap<u64, (usize, usize, Arc<egui::Galley>)>,
 ) {
     let painter = ui.painter();
-    let overflowed = if raw_ansi_mode {
-        line.raw.chars().count() > max_cols
+    let line_text = if raw_ansi_mode {
+        line.raw.as_str()
     } else {
-        line.plain.chars().count() > max_cols
+        line.plain.as_str()
     };
+    let overflowed = line_text.len() > max_cols && line_text.chars().count() > max_cols;
     let trunc_cols = if overflowed {
         Some(max_cols.saturating_sub(3))
     } else {
@@ -896,13 +897,25 @@ fn build_line_galley(
                 underline,
                 ..Default::default()
             };
-            let span_chars = span.text.chars().count();
+            let span_chars = if span.text.is_ascii() {
+                span.text.len()
+            } else {
+                span.text.chars().count()
+            };
             if span_chars <= remaining {
                 job.append(&span.text, 0.0, fmt);
                 remaining -= span_chars;
             } else {
-                let cut: String = span.text.chars().take(remaining).collect();
-                job.append(&cut, 0.0, fmt);
+                let cut_end = if span.text.is_ascii() {
+                    remaining
+                } else {
+                    span.text
+                        .char_indices()
+                        .nth(remaining)
+                        .map(|(idx, _)| idx)
+                        .unwrap_or(span.text.len())
+                };
+                job.append(&span.text[..cut_end], 0.0, fmt);
                 remaining = 0;
             }
         }

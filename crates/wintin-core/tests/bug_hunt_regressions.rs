@@ -206,4 +206,21 @@ fn regression_triggered_action_echoes_in_pale_orange_after_trigger_line() {
         echo_raw.contains("\x1b[38;2;245;190;142m"),
         "expected pale orange ANSI echo, got: {echo_raw:?}"
     );
+
+    // Silent internal triggers (`#var`, `#if` false branch, `#panel`) must NOT spam pale orange lines.
+    e.submit_input("#action {^%0H %1V} {#var last_hp %0; #if {%0 < 10} {flee}}");
+    e.drain_events();
+    let lines_before = e.sessions[e.find_session_index("mud").unwrap()]
+        .buffer
+        .len();
+    e.feed_mud_text("mud", "200H 100V Exits:N> ");
+    let ses = &e.sessions[e.find_session_index("mud").unwrap()];
+    assert!(
+        !ses.buffer
+            .lines()
+            .iter()
+            .skip(lines_before)
+            .any(|l| l.raw.contains("\x1b[38;2;245;190;142m")),
+        "silent internal/false-branch action must not emit pale-orange echo into terminal"
+    );
 }
