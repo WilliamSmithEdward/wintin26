@@ -126,6 +126,13 @@ impl MudProfile {
 
 pub const CURRENT_SETTINGS_VERSION: u32 = 2;
 
+/// Shared file picker for WinTin script files (`.tin`, `.txt`, `.rc`, `.src`).
+pub fn pick_script_file() -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .add_filter("WinTin scripts", &["tin", "txt", "rc", "src"])
+        .pick_file()
+}
+
 /// Persisted GUI + engine user settings.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]

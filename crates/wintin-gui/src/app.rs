@@ -16,7 +16,7 @@ use crate::sidebar::{
     show_profiles_modal, show_sidebar, ProfileSelection, SidebarAction, SidebarState, SidebarTab,
 };
 use crate::sound::SoundPlayer;
-use crate::storage::{AppSettings, LaunchSpec};
+use crate::storage::{pick_script_file, AppSettings, LaunchSpec};
 use crate::terminal_view::{show_terminal_viewport, TerminalAction, TerminalViewState};
 use crate::theme::{
     apply_style, panel_frame, primary_button, sidebar_toggle_button, surface_frame,
@@ -1181,10 +1181,7 @@ impl WinTinApp {
                     self.save_settings_if_enabled();
                 }
                 SidebarAction::ReadScript => {
-                    if let Some(path) = rfd::FileDialog::new()
-                        .add_filter("WinTin scripts", &["tin", "txt", "rc", "src"])
-                        .pick_file()
-                    {
+                    if let Some(path) = pick_script_file() {
                         let active_name = self.focused_session_name();
                         self.engine.submit_input_for_session(
                             active_name.as_deref(),

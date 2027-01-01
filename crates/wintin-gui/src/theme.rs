@@ -414,3 +414,26 @@ pub fn chip(ui: &mut Ui, text: &str, color: Color32, palette: &ThemePalette) {
             ui.label(RichText::new(text).small().color(color));
         });
 }
+
+/// Unified horizontal selectable tab strip shared by the sidebar and inspector sub-tabs.
+pub fn tab_strip<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    current: &mut T,
+    items: &[(T, &str)],
+    palette: &ThemePalette,
+) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        for &(value, label) in items {
+            let active = *current == value;
+            let text = RichText::new(label).color(if active {
+                palette.terminal_fg()
+            } else {
+                palette.muted_fg()
+            });
+            if ui.selectable_label(active, text).clicked() {
+                *current = value;
+            }
+        }
+    });
+}

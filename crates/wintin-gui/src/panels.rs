@@ -2,7 +2,7 @@
 //! Definitions Editor + Live Trigger Tester, BPP Smart Client, Debug/Map Log, Path.
 
 use crate::theme::{
-    card_frame, chip, primary_button, secondary_button, terminal_frame, ThemePalette,
+    card_frame, chip, primary_button, secondary_button, tab_strip, terminal_frame, ThemePalette,
 };
 use egui::{Color32, CornerRadius, Margin, RichText, ScrollArea, Ui};
 use wintin_core::action::{apply_captures, test_action_pattern, ActionVars};
@@ -111,28 +111,17 @@ pub fn show_inspector_drawer(
 ) -> Vec<InspectorAction> {
     let mut actions = Vec::new();
 
-    ui.horizontal(|ui| {
-        ui.label(RichText::new("Inspector").strong());
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.small_button("×").on_hover_text("Close (Ctrl+D)").clicked() {
-                actions.push(InspectorAction::CloseDrawer);
-            }
-        });
-    });
-
-    ui.add_space(4.0);
-    ui.horizontal_wrapped(|ui| {
-        for (tab, label) in [
+    tab_strip(
+        ui,
+        &mut state.tab,
+        &[
             (InspectorTab::Definitions, "Definitions"),
             (InspectorTab::SmartClient, "BPP"),
             (InspectorTab::DebugAndMap, "Debug & Map"),
             (InspectorTab::Path, "Path"),
-        ] {
-            if ui.selectable_label(state.tab == tab, label).clicked() {
-                state.tab = tab;
-            }
-        }
-    });
+        ],
+        palette,
+    );
     ui.separator();
 
     match state.tab {

@@ -171,3 +171,147 @@ fn perf_end_to_end_mud_roundtrip_and_render_latency() {
     drop(harness);
     let _ = server.join();
 }
+
+#[test]
+fn perf_zero_frame_local_echo_and_concurrent_split_pane_latency() {
+    use wintin_gui::dock::{DropZone, TabId};
+
+    let spawn_echo_server = || {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept");
+            let _ = stream.set_nodelay(true);
+            let mut writer = stream.try_clone().unwrap();
+            let reader = BufReader::new(stream);
+            for line in reader.lines() {
+                let Ok(cmd) = line else { break };
+                if cmd == "QUIT_BENCH" {
+                    break;
+                }
+                let reply = format!("\x1b[36mACK:{cmd}\x1b[0m\r\n");
+                if writer.write_all(reply.as_bytes()).is_err() {
+                    break;
+                }
+                let _ = writer.flush();
+            }
+        });
+        (port, handle)
+    };
+
+    let (port1, h1) = spawn_echo_server();
+    let (port2, h2) = spawn_echo_server();
+
+    let mut app = WinTinApp::new_headless();
+    app.settings.show_sidebar = false;
+    app.engine
+        .create_session("payne", "127.0.0.1", port1)
+        .unwrap();
+    app.engine
+        .create_session("lucia", "127.0.0.1", port2)
+        .unwrap();
+    app.process_engine_events();
+    app.sync_dock_tabs();
+
+    let payne_id = app.engine.sessions[0].id;
+    let lucia_id = app.engine.sessions[1].id;
+    let leaf = app.dock.focused_leaf;
+    app.dock
+        .drop_tab(leaf, TabId::Session(lucia_id), leaf, DropZone::Right);
+
+    let mut harness = Harness::builder()
+        .with_size(Vec2::new(1200.0, 760.0))
+        .build_ui_state(
+            |ui, state: &mut WinTinApp| {
+                state.render_ui(ui);
+            },
+            app,
+        );
+    harness.run_steps(2);
+
+    // 1. Verify 0-frame local echo: submitting via UIA SetValue renders the local echo
+    //    into `payne`'s buffer and UIA output on the VERY FIRST frame step!
+    let salt = format!("pane_{leaf}_ses_{payne_id}");
+    let input_id = egui::Id::unique((salt.as_str(), "wintin_command_input"));
+    harness
+        .input_mut()
+        .events
+        .push(egui::Event::AccessKitActionRequest(
+            egui::accesskit::ActionRequest {
+                action: egui::accesskit::Action::SetValue,
+                target_tree: egui::accesskit::TreeId::ROOT,
+                target_node: input_id.accesskit_id(),
+                data: Some(egui::accesskit::ActionData::Value("echo_zero_frame\n".into())),
+            },
+        ));
+    harness.step(); // SINGLE frame!
+    assert!(
+        harness.state().engine.sessions[0]
+            .buffer
+            .lines()
+            .iter()
+            .any(|l| l.plain == "echo_zero_frame"),
+        "Local command echo must render in the exact same frame (0-frame echo lag)"
+    );
+
+    // 2. Concurrent interleaved split-pane round-trips across both sessions.
+    let mut rtts = Vec::with_capacity(30);
+    for i in 0..30usize {
+        let m1 = format!("p_{i}");
+        let m2 = format!("l_{i}");
+        let t0 = Instant::now();
+        {
+            let st = harness.state_mut();
+            st.engine.submit_input_for_session(Some("payne"), &m1);
+            st.engine.submit_input_for_session(Some("lucia"), &m2);
+            st.process_engine_events();
+        }
+        let exp1 = format!("ACK:{m1}");
+        let exp2 = format!("ACK:{m2}");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            harness.step();
+            let got1 = harness.state().engine.sessions[0]
+                .buffer
+                .lines()
+                .iter()
+                .rev()
+                .take(4)
+                .any(|l| l.plain.contains(&exp1));
+            let got2 = harness.state().engine.sessions[1]
+                .buffer
+                .lines()
+                .iter()
+                .rev()
+                .take(4)
+                .any(|l| l.plain.contains(&exp2));
+            if got1 && got2 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "split-pane round-trip timed out");
+            std::thread::yield_now();
+        }
+        rtts.push(t0.elapsed());
+    }
+    rtts.sort();
+    let p50 = rtts[rtts.len() / 2];
+    let p95 = rtts[(rtts.len() * 95) / 100];
+    eprintln!(
+        "[perf] 30x Concurrent 2-pane split round-trip: p50={:.2}ms p95={:.2}ms",
+        p50.as_secs_f64() * 1000.0,
+        p95.as_secs_f64() * 1000.0,
+    );
+    assert!(p50 < Duration::from_millis(30));
+
+    {
+        let st = harness.state_mut();
+        st.engine
+            .submit_input_for_session(Some("payne"), "QUIT_BENCH");
+        st.engine
+            .submit_input_for_session(Some("lucia"), "QUIT_BENCH");
+        st.process_engine_events();
+    }
+    drop(harness);
+    let _ = h1.join();
+    let _ = h2.join();
+}

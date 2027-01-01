@@ -362,6 +362,11 @@ fn dry_and_uia_architecture_invariants() {
             );
         }
     }
+    let sidebar_src = std::fs::read_to_string("src/sidebar.rs").unwrap();
+    let panels_src = std::fs::read_to_string("src/panels.rs").unwrap();
+    assert!(sidebar_src.contains("tab_strip("));
+    assert!(panels_src.contains("tab_strip("));
+    assert!(!sidebar_src.contains("rfd::FileDialog"));
 
     // 2. End-to-end 3-level ScriptLayer inheritance execution in WinTinEngine:
     //    Global -> MUD (overrides Global) -> Character (overrides MUD and Global).

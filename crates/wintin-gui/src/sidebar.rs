@@ -6,8 +6,10 @@
 
 use crate::fonts::FONT_CHOICES;
 use crate::panels::{show_inspector_drawer, InspectorAction, InspectorState};
-use crate::storage::{AppSettings, CharacterProfile, LaunchSpec, MudProfile, ScriptLayer};
-use crate::theme::{modal_frame, primary_button, secondary_button, ThemePalette};
+use crate::storage::{
+    pick_script_file, AppSettings, CharacterProfile, LaunchSpec, MudProfile, ScriptLayer,
+};
+use crate::theme::{modal_frame, primary_button, secondary_button, tab_strip, ThemePalette};
 use egui::{RichText, ScrollArea, Ui};
 use wintin_core::WinTinEngine;
 
@@ -61,25 +63,17 @@ pub fn show_sidebar(
 ) -> Vec<SidebarAction> {
     let mut actions = Vec::new();
 
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        for (tab, label) in [
+    tab_strip(
+        ui,
+        &mut state.tab,
+        &[
             (SidebarTab::Profiles, "Profiles"),
             (SidebarTab::Inspector, "Inspect"),
             (SidebarTab::Session, "Session"),
             (SidebarTab::Settings, "Settings"),
-        ] {
-            let active = state.tab == tab;
-            let text = RichText::new(label).color(if active {
-                palette.terminal_fg()
-            } else {
-                palette.muted_fg()
-            });
-            if ui.selectable_label(active, text).clicked() {
-                state.tab = tab;
-            }
-        }
-    });
+        ],
+        palette,
+    );
     ui.separator();
     ui.add_space(4.0);
 
@@ -404,44 +398,21 @@ fn show_settings_sidebar(
                     combo_resp.response.labelled_by(lbl_font.id);
                     ui.end_row();
 
-                    let lbl_size = ui.label("Font Size");
-                    let r_size = ui
-                        .add(
-                            egui::Slider::new(&mut settings.font_size, 11.0..=26.0)
-                                .step_by(0.5)
-                                .show_value(false),
-                        )
-                        .labelled_by(lbl_size.id);
-                    if r_size.changed() {
+                    if labeled_slider(ui, "Font Size", &mut settings.font_size, 11.0..=26.0, 0.5) {
                         changed = true;
                     }
-                    ui.end_row();
-
-                    let lbl_lh = ui.label("Line Height");
-                    let r_lh = ui
-                        .add(
-                            egui::Slider::new(&mut settings.line_height_mult, 1.05..=1.55)
-                                .step_by(0.02)
-                                .show_value(false),
-                        )
-                        .labelled_by(lbl_lh.id);
-                    if r_lh.changed() {
+                    if labeled_slider(
+                        ui,
+                        "Line Height",
+                        &mut settings.line_height_mult,
+                        1.05..=1.55,
+                        0.02,
+                    ) {
                         changed = true;
                     }
-                    ui.end_row();
-
-                    let lbl_scale = ui.label("UI Scale");
-                    let r_scale = ui
-                        .add(
-                            egui::Slider::new(&mut settings.ui_scale, 0.85..=1.5)
-                                .step_by(0.05)
-                                .show_value(false),
-                        )
-                        .labelled_by(lbl_scale.id);
-                    if r_scale.changed() {
+                    if labeled_slider(ui, "UI Scale", &mut settings.ui_scale, 0.85..=1.5, 0.05) {
                         changed = true;
                     }
-                    ui.end_row();
 
                     let lbl_wrap = ui.label("Wrap");
                     ui.horizontal(|ui| {
@@ -923,10 +894,7 @@ fn show_script_layer_editor(
             changed = true;
         }
         if ui.add(secondary_button("...", palette)).clicked() {
-            if let Some(path) = rfd::FileDialog::new()
-                .add_filter("WinTin scripts", &["tin", "txt", "rc", "src"])
-                .pick_file()
-            {
+            if let Some(path) = pick_script_file() {
                 layer.script_file = path.to_string_lossy().to_string();
                 changed = true;
             }
@@ -948,6 +916,21 @@ fn show_script_layer_editor(
         changed = true;
     }
     changed
+}
+
+fn labeled_slider(
+    ui: &mut Ui,
+    label: &str,
+    value: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+    step: f64,
+) -> bool {
+    let lbl = ui.label(label);
+    let resp = ui
+        .add(egui::Slider::new(value, range).step_by(step).show_value(false))
+        .labelled_by(lbl.id);
+    ui.end_row();
+    resp.changed()
 }
 
 /// Shared compact `Go` / `Win` launch buttons for MUD and Character rows in the sidebar.
