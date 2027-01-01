@@ -468,25 +468,23 @@ pub fn show_input_bar(
     );
 
     let font = FontId::monospace(font_size.clamp(12.5, 18.0));
-    let line_h = ui.fonts_mut(|f| f.row_height(&font)).ceil().max(18.0);
     let inner_x_pad = 10.0f32;
-    let inner_w = (box_rect.width() - inner_x_pad * 2.0).max(40.0);
-    let text_top = (box_rect.center().y - line_h * 0.5).round();
-    let text_rect = Rect::from_min_size(
-        Pos2::new(box_rect.min.x + inner_x_pad, text_top),
-        Vec2::new(inner_w, line_h),
-    );
+    let inner_rect = box_rect.shrink2(Vec2::new(inner_x_pad, 2.0));
+    let inner_w = inner_rect.width().max(40.0);
+    let inner_h = inner_rect.height().max(18.0);
     let is_multiline = !password_mode && state.text.contains('\n');
     let input_hint = if password_mode { "Password" } else { "" };
 
     let response = ui
-        .scope_builder(egui::UiBuilder::new().max_rect(text_rect), |ui| {
+        .scope_builder(egui::UiBuilder::new().max_rect(inner_rect), |ui| {
+            ui.spacing_mut().interact_size.y = 0.0;
             if is_multiline {
                 ui.add_sized(
-                    Vec2::new(inner_w, line_h),
+                    Vec2::new(inner_w, inner_h),
                     egui::TextEdit::multiline(&mut state.text)
                         .id(input_id)
                         .frame(egui::Frame::NONE)
+                        .margin(egui::Margin::ZERO)
                         .interactive(!modal_open)
                         .font(font)
                         .desired_width(inner_w)
@@ -495,10 +493,11 @@ pub fn show_input_bar(
                 )
             } else {
                 ui.add_sized(
-                    Vec2::new(inner_w, line_h),
+                    Vec2::new(inner_w, inner_h),
                     egui::TextEdit::singleline(&mut state.text)
                         .id(input_id)
                         .frame(egui::Frame::NONE)
+                        .margin(egui::Margin::ZERO)
                         .interactive(!modal_open)
                         .password(password_mode)
                         .align(Align2::LEFT_CENTER)

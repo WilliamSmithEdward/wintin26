@@ -771,4 +771,24 @@ fn gui_render_visual_verification_pngs() {
             .save(out_dir.join("02_profiles_modal_and_settings_sidebar.png"))
             .unwrap();
     }
+
+    // 4. Focused prompt with text and caret (`asdf|`) to verify exact vertical centering
+    {
+        let mut app = WinTinApp::new_headless();
+        app.settings.show_sidebar = false;
+        app.input_state.text = "asdf".to_string();
+        app.input_state.request_focus = true;
+        app.input_state.move_cursor_to_end = true;
+
+        let mut harness = Harness::builder()
+            .with_size(Vec2::new(400.0, 120.0))
+            .wgpu()
+            .build_ui_state(|ui, state: &mut WinTinApp| state.render_ui(ui), app);
+        harness.run_steps(4);
+        harness
+            .render()
+            .unwrap()
+            .save(out_dir.join("03_focused_prompt_asdf.png"))
+            .unwrap();
+    }
 }
