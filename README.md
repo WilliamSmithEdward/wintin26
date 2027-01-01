@@ -12,13 +12,13 @@ A faithful, memory-safe Rust port of **WinTin 95 v1.80** (originally created by 
 ## Workspace Structure
 
 - `crates/wintin-core`: Pure, zero-unsafe Rust implementation of the WinTin / TinTin++ MUD engine, parser, scripting runtime, Telnet IAC codec, ANSI SGR state machine, bounded scrollback buffer, MSP sound parser, BPP Smart Client parser, and `#winmap` recorder.
-- `crates/wintin-gui`: Modern 2026 desktop client (`wintin26`) staying faithful to WinTin in spirit while adding high-DPI GPU text rendering, curated dark and light themes, multi-session and child-window tabs, virtualized scrollback with multi-line selection and live search, a collapsible Definitions and BPP Inspector drawer, and automated headless GUI verification.
+- `crates/wintin-gui`: Modern 2026 desktop client (`wintin26`) staying faithful to WinTin in spirit with a single matte-charcoal UI, high-DPI GPU text rendering, a collapsible Profiles sidebar (`Ctrl+B`) and unified `Global -> MUD -> Character` Profiles modal (`Ctrl+K`), recursive 5-way drag-compass tab splitting/stacking, tear-off and drag-to-dock native OS session windows, virtualized bottom-anchored scrollback with multi-line selection and live search, Windows UIA automation support ([AgentUse.md](AgentUse.md)), and automated headless GUI and latency verification.
 
 ## Security Hardening vs. Legacy WinTin 95
 
 - No unsafe C string buffers, stack overflows, or use-after-free bugs.
 - `#system` shell execution and `popen` are omitted.
-- External untrusted COM servers (`Mapper.exe`, `COleObjectFactory::UpdateRegistryAll`) are never invoked; `#winmap` events are recorded safely in-memory and displayed in the Inspector.
+- External untrusted COM servers (`Mapper.exe`, `COleObjectFactory::UpdateRegistryAll`) are never invoked; `#winmap` events are recorded safely in-memory.
 - MSP sound triggers (`!!SOUND(...)` / `!!MUSIC(...)`) strictly confine file resolution inside the configured sound directory, blocking `..` traversal, drive prefixes, UNC paths, and automatic remote URL downloads.
 - Recursive `#alias` / `#action` loops and speedwalk repeat counts are bounded safely against runaway execution.
 
@@ -52,8 +52,8 @@ cargo run --release -p wintin-gui -- mymud.tin
 
 | Shortcut | Action |
 |---|---|
-| `Ctrl+K` | Open Quick Connect & Saved Profiles (or launch the built-in Local Demo MUD) |
-| `Ctrl+D` | Toggle Inspector Drawer (Definitions, Live Trigger Tester, BPP Smart Client, Debug/Map, Path) |
+| `Ctrl+B` | Toggle Profiles Sidebar |
+| `Ctrl+K` | Open Profiles Modal (`Global -> MUD -> Character`) |
 | `Ctrl+F` | Find in Scrollback |
 | `Ctrl+C` / `Ctrl+V` | Copy Selection / Paste |
 | `Ctrl+A` | Select All Scrollback |
@@ -61,4 +61,6 @@ cargo run --release -p wintin-gui -- mymud.tin
 | `Up` / `Down` | Smart Prefix-Filtered Command History |
 | `Tab` | Tab-Complete / Cycle Candidates |
 | `Shift+Enter` | Insert Newline (Multi-Line Batch) |
+| `Numpad 8 / 2 / 4 / 6 / + / -` | Default Global Movement (`north`, `south`, `west`, `east`, `down`, `up`) |
 | `F1` - `F12`, `PgUp` / `PgDn` | Trigger `VK_*` Aliases (or Page Scroll when unbound) |
+| Drag Tab / Popout Window | Stack (`Center`), 4-way Split (`Left`/`Right`/`Top`/`Bottom`), Tear Off, or Drag Back to Dock |

@@ -183,4 +183,18 @@ impl Session {
         self.insert_history(&resolved);
         resolved
     }
+
+    /// Snapshot all persistent scripting lists (`aliases`, `actions`, `subs`, `myvars`,
+    /// `highs`, `antisubs`, `pathdirs`) for diffing and auto-saving character scripts.
+    pub fn snapshot_lists(&self) -> CommonLists {
+        CommonLists {
+            aliases: self.aliases.clone(),
+            actions: self.actions.clone(),
+            subs: self.subs.clone(),
+            myvars: self.myvars.clone(),
+            highs: self.highs.clone(),
+            antisubs: self.antisubs.clone(),
+            pathdirs: self.pathdirs.clone(),
+        }
+    }
 }

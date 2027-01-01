@@ -208,3 +208,172 @@ pub fn format_command_file(
 
     out
 }
+
+/// Serialize character-specific additions, overrides, and removals relative to an
+/// inherited `Global + MUD` baseline so auto-saving a character's `.tin` script
+/// preserves overrides without duplicating unchanged inherited definitions.
+pub fn format_session_diff_file(
+    tintin_char: char,
+    current: &CommonLists,
+    baseline: &CommonLists,
+) -> String {
+    let mut out = String::new();
+
+    for n in current.aliases.iter() {
+        let same = baseline
+            .aliases
+            .search_exact(&n.left)
+            .is_some_and(|b| b.right == n.right);
+        if !same {
+            out.push_str(&prepare_for_write(tintin_char, "alias", &n.left, &n.right, ""));
+        }
+    }
+    for b in baseline.aliases.iter() {
+        if current.aliases.search_exact(&b.left).is_none() {
+            out.push_str(&prepare_for_write(tintin_char, "unalias", &b.left, "", ""));
+        }
+    }
+
+    for n in current.actions.iter() {
+        let same = baseline
+            .actions
+            .search_exact(&n.left)
+            .is_some_and(|b| b.right == n.right && b.pr == n.pr);
+        if !same {
+            out.push_str(&prepare_for_write(
+                tintin_char,
+                "action",
+                &n.left,
+                &n.right,
+                &n.pr,
+            ));
+        }
+    }
+    for b in baseline.actions.iter() {
+        if current.actions.search_exact(&b.left).is_none() {
+            out.push_str(&prepare_for_write(tintin_char, "unaction", &b.left, "", ""));
+        }
+    }
+
+    for n in current.antisubs.iter() {
+        if baseline.antisubs.search_exact(&n.left).is_none() {
+            out.push_str(&prepare_for_write(
+                tintin_char,
+                "antisubstitute",
+                &n.left,
+                "",
+                "",
+            ));
+        }
+    }
+    for b in baseline.antisubs.iter() {
+        if current.antisubs.search_exact(&b.left).is_none() {
+            out.push_str(&prepare_for_write(
+                tintin_char,
+                "unantisubstitute",
+                &b.left,
+                "",
+                "",
+            ));
+        }
+    }
+
+    for n in current.subs.iter() {
+        let same = baseline
+            .subs
+            .search_exact(&n.left)
+            .is_some_and(|b| b.right == n.right);
+        if !same {
+            out.push_str(&prepare_for_write(
+                tintin_char,
+                "substitute",
+                &n.left,
+                &n.right,
+                "",
+            ));
+        }
+    }
+    for b in baseline.subs.iter() {
+        if current.subs.search_exact(&b.left).is_none() {
+            out.push_str(&prepare_for_write(
+                tintin_char,
+                "unsubstitute",
+                &b.left,
+                "",
+                "",
+            ));
+        }
+    }
+
+    for n in current.myvars.iter() {
+        let same = baseline
+            .myvars
+            .search_exact(&n.left)
+            .is_some_and(|b| b.right == n.right);
+        if !same {
+            out.push_str(&prepare_for_write(
+                tintin_char,
+                "variable",
+                &n.left,
+                &n.right,
+                "",
+            ));
+        }
+    }
+    for b in baseline.myvars.iter() {
+        if current.myvars.search_exact(&b.left).is_none() {
+            out.push_str(&prepare_for_write(
+                tintin_char,
+                "unvariable",
+                &b.left,
+                "",
+                "",
+            ));
+        }
+    }
+
+    for n in current.highs.iter() {
+        let same = baseline
+            .highs
+            .search_exact(&n.left)
+            .is_some_and(|b| b.right == n.right);
+        if !same {
+            out.push_str(&prepare_for_write(
+                tintin_char,
+                "highlight",
+                &n.right,
+                &n.left,
+                "",
+            ));
+        }
+    }
+    for b in baseline.highs.iter() {
+        if current.highs.search_exact(&b.left).is_none() {
+            out.push_str(&prepare_for_write(
+                tintin_char,
+                "unhighlight",
+                &b.left,
+                "",
+                "",
+            ));
+        }
+    }
+
+    for n in current.pathdirs.iter() {
+        let same = baseline
+            .pathdirs
+            .search_exact(&n.left)
+            .is_some_and(|b| b.right == n.right);
+        if !same {
+            out.push_str(&prepare_for_write(
+                tintin_char,
+                "pathdir",
+                &n.left,
+                &n.right,
+                "",
+            ));
+        }
+    }
+
+    out
+}

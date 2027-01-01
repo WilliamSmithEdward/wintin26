@@ -11,7 +11,7 @@ use crate::dock::{
     DockState, DropZone, SplitDir, TabId,
 };
 use crate::fonts::configure_fonts;
-use crate::input_bar::{show_input_bar, InputBarAction, InputBarState};
+use crate::input_bar::{input_bar_height, show_input_bar, InputBarAction, InputBarState};
 use crate::sidebar::{
     show_profiles_modal, show_sidebar, ProfileSelection, SidebarAction, SidebarState,
 };
@@ -19,25 +19,32 @@ use crate::sound::SoundPlayer;
 use crate::storage::{AppSettings, LaunchSpec};
 use crate::terminal_view::{show_terminal_viewport, TerminalAction, TerminalViewState};
 use crate::theme::{
-    apply_style, button, compact_button, panel_frame, sidebar_toggle_button, terminal_frame,
-    ThemePalette,
+    apply_style, button, compact_button, paint_resize_grip, panel_frame, sidebar_toggle_button,
+    terminal_frame, ThemePalette,
 };
 use egui::{
     Color32, Context, CornerRadius, Id, Key, Margin, Modifiers, Pos2, Rect, RichText, Sense,
     Stroke, Ui, Vec2, ViewportBuilder, ViewportId,
 };
 use std::collections::{BTreeSet, HashMap};
+use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
+use wintin_core::files::format_session_diff_file;
 use wintin_core::msp::{resolve_safe_sound_path, MspAction};
+use wintin_core::session::CommonLists;
 use wintin_core::telnet::{net_channel, NetMessage, TcpTransport};
 use wintin_core::{EngineEvent, ScreenBuffer, WinTinEngine, WIN_INPUT, WIN_MAIN};
 
 /// Maximum plain-text lines exposed via each session's UIA `Terminal output` node.
 const UIA_TRANSCRIPT_TAIL_LINES: usize = 80;
 
-/// Uniform height for the bottom command input bar (8px equidistant margin on all 4 sides).
-const INPUT_BAR_HEIGHT: f32 = 50.0;
+#[derive(Debug, Clone)]
+struct SessionScriptBinding {
+    path: PathBuf,
+    inherited_baseline: CommonLists,
+    last_saved_diff: String,
+}
 
 #[derive(Debug, Clone, Default)]
 struct UiaSessionCache {
@@ -65,6 +72,7 @@ pub struct WinTinApp {
     pub session_terminal_states: HashMap<u64, TerminalViewState>,
     pub session_input_states: HashMap<u64, InputBarState>,
     pub session_titles: HashMap<u64, String>,
+    session_scripts: HashMap<u64, SessionScriptBinding>,
     session_uia_cache: HashMap<u64, UiaSessionCache>,
     pub detached_sessions: BTreeSet<u64>,
     pub detached_positions: HashMap<u64, Pos2>,
@@ -152,6 +160,7 @@ impl WinTinApp {
             session_terminal_states: HashMap::new(),
             session_input_states: HashMap::new(),
             session_titles: HashMap::new(),
+            session_scripts: HashMap::new(),
             session_uia_cache: HashMap::new(),
             detached_sessions: BTreeSet::new(),
             detached_positions: HashMap::new(),
@@ -439,17 +448,66 @@ impl WinTinApp {
                     .set_max_lines(self.settings.max_scrollback_lines);
                 self.process_engine_events();
 
-                for script in &spec.script_files {
+                // 1. Apply inherited Global -> MUD layers first.
+                for script in &spec.inherited_scripts {
                     self.engine.submit_input_for_session(
                         Some(&unique_name),
                         &format!("#read {{{script}}}"),
                     );
                     self.process_engine_events();
                 }
-                for cmd in &spec.inline_commands {
+                for cmd in &spec.inherited_commands {
                     self.engine
                         .submit_input_for_session(Some(&unique_name), cmd);
                     self.process_engine_events();
+                }
+
+                // 2. Snapshot inherited Global + MUD baseline before applying the Character layer.
+                let inherited_baseline = self
+                    .engine
+                    .find_session_by_id(ses_id)
+                    .map(|idx| self.engine.sessions[idx].snapshot_lists())
+                    .unwrap_or_default();
+
+                // 3. Apply Character script file and any legacy inline commands.
+                if let Some(ref char_script) = spec.character_script {
+                    if char_script.is_file() {
+                        let script_str = char_script.to_string_lossy();
+                        self.engine.submit_input_for_session(
+                            Some(&unique_name),
+                            &format!("#read {{{script_str}}}"),
+                        );
+                        self.process_engine_events();
+                    }
+                }
+                for cmd in &spec.character_commands {
+                    self.engine
+                        .submit_input_for_session(Some(&unique_name), cmd);
+                    self.process_engine_events();
+                }
+
+                // 4. Bind character script for automatic saving on prompt script edits.
+                if let Some(path) = spec.character_script {
+                    let last_saved_diff = self
+                        .engine
+                        .find_session_by_id(ses_id)
+                        .map(|idx| {
+                            let cur = self.engine.sessions[idx].snapshot_lists();
+                            format_session_diff_file(
+                                self.engine.config.tintin_char,
+                                &cur,
+                                &inherited_baseline,
+                            )
+                        })
+                        .unwrap_or_default();
+                    self.session_scripts.insert(
+                        ses_id,
+                        SessionScriptBinding {
+                            path,
+                            inherited_baseline,
+                            last_saved_diff,
+                        },
+                    );
                 }
 
                 if spec.detached_window {
@@ -559,8 +617,9 @@ impl WinTinApp {
         }
 
         // 2. Collapsible Left Profiles Sidebar (`Ctrl+B`): fixed user-controlled width
+        let mut sidebar_divider_center: Option<Pos2> = None;
         if self.settings.show_sidebar {
-            egui::Panel::left("wintin_sidebar")
+            let panel_resp = egui::Panel::left("wintin_sidebar")
                 .resizable(true)
                 .default_size(240.0)
                 .min_size(210.0)
@@ -575,6 +634,8 @@ impl WinTinApp {
                     );
                     self.handle_sidebar_actions(actions);
                 });
+            let r = panel_resp.response.rect;
+            sidebar_divider_center = Some(Pos2::new(r.max.x, r.center().y));
         }
 
         // 4. Central Panel: Recursive Split-Pane Dock Workspace OR Welcome View
@@ -699,6 +760,20 @@ impl WinTinApp {
                     self.palette.terminal_fg(),
                 );
             }
+        }
+
+        // Paint subtle vertically centered resize grip on the sidebar divider.
+        if let Some(center) = sidebar_divider_center {
+            let near_divider = ctx.input(|i| {
+                i.pointer
+                    .hover_pos()
+                    .is_some_and(|p| (p.x - center.x).abs() <= 6.0)
+            });
+            let layer = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                Id::unique("wintin_sidebar_resize_grip"),
+            ));
+            paint_resize_grip(&layer, center, true, near_divider, &self.palette);
         }
 
         // 5. Centered Profiles Modal (`Ctrl+K`)
@@ -886,12 +961,13 @@ impl WinTinApp {
                     });
                 }
 
-                // 5-way Drag Compass overlay when dragging a tab over this pane (internal or from detached window)
+                // 5-way Drag Compass overlay when dragging a tab, or full-edge drop preview
+                // when dragging a popped-out OS window back over this pane.
                 if let Some((src_leaf, drag_tab)) = self.dock.dragging_tab.clone() {
                     if let Some(pointer) = ui.input(|i| i.pointer.hover_pos()) {
                         if body_rect.contains(pointer) {
                             let hovered_zone =
-                                paint_five_way_compass(ui, body_rect, pointer, &self.palette);
+                                paint_five_way_compass(ui, body_rect, pointer, &self.palette, true);
                             if ui.input(|i| i.pointer.primary_released()) {
                                 if let Some(zone) = hovered_zone {
                                     *pending_drop = Some((src_leaf, drag_tab, leaf_id, zone));
@@ -902,7 +978,7 @@ impl WinTinApp {
                 } else if let Some((_ses_id, local_pos)) = detached_local_pos {
                     if body_rect.contains(local_pos) {
                         if let Some(zone) =
-                            paint_five_way_compass(ui, body_rect, local_pos, &self.palette)
+                            paint_five_way_compass(ui, body_rect, local_pos, &self.palette, false)
                         {
                             self.detached_drop_target = Some((leaf_id, zone));
                         }
@@ -948,7 +1024,7 @@ impl WinTinApp {
         self.engine.sessions[ses_idx].unread_lines = 0;
         let ses_name = self.engine.sessions[ses_idx].name.clone();
         let rect = ui.max_rect();
-        let input_h = INPUT_BAR_HEIGHT;
+        let input_h = input_bar_height(ui, self.settings.font_size);
         let term_rect = Rect::from_min_max(
             rect.min,
             Pos2::new(rect.max.x, (rect.max.y - input_h).max(rect.min.y)),
@@ -1045,6 +1121,8 @@ impl WinTinApp {
     fn close_tab(&mut self, tab: &TabId) {
         match tab {
             TabId::Session(id) => {
+                self.auto_save_session_script(*id);
+                self.session_scripts.remove(id);
                 if let Some(idx) = self.engine.find_session_by_id(*id) {
                     let name = self.engine.sessions[idx].name.clone();
                     self.engine
@@ -1075,7 +1153,7 @@ impl WinTinApp {
     fn show_welcome_workspace(&mut self, ui: &mut Ui) {
         let rect = ui.available_rect_before_wrap();
         let (header_rect, below_header) = paint_tab_bar_chrome(ui, rect, &self.palette);
-        let input_h = INPUT_BAR_HEIGHT;
+        let input_h = input_bar_height(ui, self.settings.font_size);
         let welcome_rect = Rect::from_min_max(
             below_header.min,
             Pos2::new(
@@ -1199,12 +1277,13 @@ impl WinTinApp {
             }
 
             let mut should_dock = false;
+            let mut should_close = false;
             let main_rect = self.main_inner_rect;
 
             ctx.show_viewport_immediate(vp_id, builder, |ui, _class| {
                 let vp_ctx = ui.ctx().clone();
                 if vp_ctx.input(|i| i.viewport().close_requested()) {
-                    should_dock = true;
+                    should_close = true;
                 }
                 if let Some(idx) = self.engine.find_session_by_id(ses_id) {
                     self.engine.sessions[idx].unread_lines = 0;
@@ -1217,12 +1296,14 @@ impl WinTinApp {
                 }
 
                 // Track dragging this popped-out OS window by its native titlebar back over
-                // the main window to show the 5-way drag compass and dock on release.
+                // the main window using the live OS cursor position for effortless edge/center docking.
                 if let Some(outer) = vp_ctx.input(|i| i.viewport().outer_rect) {
                     let prev = self.detached_outer_rects.insert(ses_id, outer);
                     let moved = prev.is_some_and(|p| (p.min - outer.min).length_sq() > 1.0);
                     let lmb_down = is_primary_mouse_down();
-                    let anchor = Pos2::new(outer.center().x, outer.min.y + 16.0);
+                    let ppp = ctx.pixels_per_point().max(0.5);
+                    let anchor = get_global_cursor_pos(ppp)
+                        .unwrap_or_else(|| Pos2::new(outer.center().x, outer.min.y + 16.0));
                     let was_dragging = self
                         .detached_drag
                         .is_some_and(|(drag_id, _)| drag_id == ses_id);
@@ -1246,14 +1327,40 @@ impl WinTinApp {
                 }
 
                 let salt = format!("detached_ses_{ses_id}");
+                let docking_now = self.detached_drag.is_some_and(|(drag_id, anchor)| {
+                    drag_id == ses_id && main_rect.is_some_and(|mr| mr.contains(anchor))
+                });
                 egui::CentralPanel::default()
                     .frame(egui::Frame::NONE)
                     .show(ui, |ui| {
                         self.render_session_body(ui, &vp_ctx, ses_id, &salt);
+                        if docking_now {
+                            let r = vp_ctx.content_rect();
+                            let layer = vp_ctx.layer_painter(egui::LayerId::new(
+                                egui::Order::Foreground,
+                                Id::unique((&salt, "dock_ready_overlay")),
+                            ));
+                            layer.rect_filled(r, 0.0, self.palette.backdrop_fill());
+                            layer.rect_stroke(
+                                r.shrink(2.0),
+                                CornerRadius::same(4),
+                                Stroke::new(2.0, self.palette.highlight_border()),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
                     });
             });
 
-            if should_dock {
+            if should_close {
+                self.auto_save_session_script(ses_id);
+                self.session_scripts.remove(&ses_id);
+                self.detached_sessions.remove(&ses_id);
+                self.detached_positions.remove(&ses_id);
+                self.detached_outer_rects.remove(&ses_id);
+                self.engine
+                    .handle_session_closed(&ses_name, Some("Closed by user"));
+                self.process_engine_events();
+            } else if should_dock {
                 self.detached_positions.remove(&ses_id);
                 self.detached_outer_rects.remove(&ses_id);
                 if let Some((leaf_id, zone)) = self.detached_drop_target.take() {
@@ -1266,6 +1373,35 @@ impl WinTinApp {
                 } else {
                     self.dock_session(ses_id);
                 }
+            }
+        }
+    }
+
+    /// Persist any character-level script changes (added, overridden, or removed
+    /// aliases, actions, variables, highlights, substitutes, antisubstitutes, or
+    /// pathdirs) to the character's `.tin` script file when they differ from the
+    /// last saved snapshot.
+    pub fn auto_save_session_script(&mut self, ses_id: u64) {
+        let Some(ses_idx) = self.engine.find_session_by_id(ses_id) else {
+            return;
+        };
+        let Some(binding) = self.session_scripts.get_mut(&ses_id) else {
+            return;
+        };
+        let current = self.engine.sessions[ses_idx].snapshot_lists();
+        let new_diff = format_session_diff_file(
+            self.engine.config.tintin_char,
+            &current,
+            &binding.inherited_baseline,
+        );
+        if new_diff != binding.last_saved_diff {
+            if let Some(parent) = binding.path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+            }
+            if std::fs::write(&binding.path, &new_diff).is_ok() {
+                binding.last_saved_diff = new_diff;
             }
         }
     }
@@ -1285,6 +1421,7 @@ impl WinTinApp {
                         self.process_engine_events();
                     }
                     if let Some(id) = target_ses_id {
+                        self.auto_save_session_script(id);
                         self.session_terminal_states
                             .entry(id)
                             .or_default()
@@ -1294,6 +1431,9 @@ impl WinTinApp {
                 InputBarAction::TriggerMacro(vk) => {
                     self.engine.trigger_key_macro_for_session(target_session, &vk);
                     self.process_engine_events();
+                    if let Some(id) = target_ses_id {
+                        self.auto_save_session_script(id);
+                    }
                 }
                 InputBarAction::PageScrollUp => {
                     if let Some(id) = target_ses_id {
@@ -1678,4 +1818,24 @@ fn is_primary_mouse_down() -> bool {
 #[cfg(not(windows))]
 fn is_primary_mouse_down() -> bool {
     false
+}
+
+#[cfg(windows)]
+fn get_global_cursor_pos(pixels_per_point: f32) -> Option<Pos2> {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
+    let mut pt = POINT { x: 0, y: 0 };
+    if unsafe { GetCursorPos(&mut pt) } != 0 {
+        Some(Pos2::new(
+            pt.x as f32 / pixels_per_point,
+            pt.y as f32 / pixels_per_point,
+        ))
+    } else {
+        None
+    }
+}
+
+#[cfg(not(windows))]
+fn get_global_cursor_pos(_pixels_per_point: f32) -> Option<Pos2> {
+    None
 }

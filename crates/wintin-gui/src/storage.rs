@@ -85,6 +85,14 @@ pub struct LaunchSpec {
     pub script_files: Vec<String>,
     /// Ordered inline commands to execute (Global -> MUD -> Character).
     pub inline_commands: Vec<String>,
+    /// Inherited `Global -> MUD` script files executed before snapshotting the baseline.
+    pub inherited_scripts: Vec<String>,
+    /// Inherited `Global -> MUD` inline commands executed before snapshotting the baseline.
+    pub inherited_commands: Vec<String>,
+    /// Character's `.tin` script path (loaded after inherited layers and auto-saved on prompt edits).
+    pub character_script: Option<PathBuf>,
+    /// Legacy character inline commands executed after `character_script`.
+    pub character_commands: Vec<String>,
     /// Open directly in a detached OS window (ideal for isolated UIA automation).
     pub detached_window: bool,
 }
@@ -98,6 +106,16 @@ impl MudProfile {
         detached_window: bool,
     ) -> LaunchSpec {
         let ch_opt = char_idx.and_then(|i| self.characters.get(i));
+        let (inherited_scripts, inherited_commands) =
+            ScriptLayer::resolve_chain(&[global, &self.layer]);
+        let (character_script, character_commands) = match ch_opt {
+            Some(ch) => {
+                let (mut files, cmds) = ScriptLayer::resolve_chain(&[&ch.layer]);
+                (files.pop().map(PathBuf::from), cmds)
+            }
+            None => (None, Vec::new()),
+        };
+
         let mut layers: Vec<&ScriptLayer> = vec![global, &self.layer];
         if let Some(ch) = ch_opt {
             layers.push(&ch.layer);
@@ -119,6 +137,10 @@ impl MudProfile {
             port: self.port,
             script_files,
             inline_commands,
+            inherited_scripts,
+            inherited_commands,
+            character_script,
+            character_commands,
             detached_window,
         }
     }
@@ -221,6 +243,10 @@ impl AppSettings {
             session_name: name,
             host,
             port,
+            inherited_scripts: script_files.clone(),
+            inherited_commands: inline_commands.clone(),
+            character_script: None,
+            character_commands: Vec::new(),
             script_files,
             inline_commands,
             detached_window,
@@ -241,6 +267,34 @@ impl AppSettings {
                 .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
                 .map(|p| p.join("wintin26").join("config.json"))
         }
+    }
+
+    /// Directory where default per-character `.tin` scripts are stored.
+    pub fn scripts_dir() -> PathBuf {
+        Self::config_path()
+            .and_then(|p| p.parent().map(|d| d.join("scripts")))
+            .unwrap_or_else(|| PathBuf::from("scripts"))
+    }
+
+    /// Collect all non-empty script paths across Global, MUDs, and Characters,
+    /// optionally excluding one `(mud_idx, Option<char_idx>)` owner.
+    pub fn collect_script_paths(&self, exclude: Option<(usize, Option<usize>)>) -> Vec<String> {
+        let mut out = Vec::new();
+        if !self.global.script_file.trim().is_empty() {
+            out.push(self.global.script_file.trim().to_string());
+        }
+        for (m_idx, mud) in self.profiles.iter().enumerate() {
+            if exclude != Some((m_idx, None)) && !mud.layer.script_file.trim().is_empty() {
+                out.push(mud.layer.script_file.trim().to_string());
+            }
+            for (c_idx, ch) in mud.characters.iter().enumerate() {
+                if exclude != Some((m_idx, Some(c_idx))) && !ch.layer.script_file.trim().is_empty()
+                {
+                    out.push(ch.layer.script_file.trim().to_string());
+                }
+            }
+        }
+        out
     }
 
     pub fn load() -> Self {
@@ -290,4 +344,117 @@ impl AppSettings {
         }
         pal
     }
+}
+
+/// Sanitize a name component for safe Windows filenames (`< > : " / \ | ? *`,
+/// control chars, trailing dots/spaces, and Windows reserved device names).
+pub fn sanitize_windows_filename_part(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_sep = false;
+    for ch in raw.trim().chars() {
+        let valid = ch.is_ascii_alphanumeric() || ch == '-' || ch == '_';
+        if valid {
+            out.push(ch.to_ascii_lowercase());
+            prev_sep = false;
+        } else if !prev_sep && !out.is_empty() {
+            out.push('_');
+            prev_sep = true;
+        }
+    }
+    while out.ends_with('_') || out.ends_with('.') || out.ends_with('-') {
+        out.pop();
+    }
+    if out.is_empty() {
+        return "unnamed".to_string();
+    }
+    let upper = out.to_ascii_uppercase();
+    let is_reserved = matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    );
+    if is_reserved {
+        format!("_{out}")
+    } else {
+        out
+    }
+}
+
+/// Build the default Windows-safe script filename `<mud>_<character>.tin` in `dir`.
+pub fn default_character_script_path_in(dir: &std::path::Path, mud_name: &str, char_name: &str) -> PathBuf {
+    let mud = sanitize_windows_filename_part(mud_name);
+    let ch = sanitize_windows_filename_part(char_name);
+    dir.join(format!("{mud}_{ch}.tin"))
+}
+
+/// Build the default Windows-safe script path in `AppSettings::scripts_dir()`.
+pub fn default_character_script_path(mud_name: &str, char_name: &str) -> PathBuf {
+    default_character_script_path_in(&AppSettings::scripts_dir(), mud_name, char_name)
+}
+
+fn path_matches_any(candidate: &std::path::Path, existing: &[String]) -> bool {
+    let cand_norm = candidate.to_string_lossy().to_ascii_lowercase();
+    existing
+        .iter()
+        .any(|p| p.trim().to_ascii_lowercase() == cand_norm)
+}
+
+/// Check if `desired` already exists on disk or is already referenced by another profile.
+/// If conflicted, returns `Some(suggested_unique_path)` (e.g. `arctic_payne_2.tin`).
+pub fn detect_script_conflict(desired: &std::path::Path, existing_scripts: &[String]) -> Option<PathBuf> {
+    if !desired.exists() && !path_matches_any(desired, existing_scripts) {
+        return None;
+    }
+    let parent = desired.parent().unwrap_or_else(|| std::path::Path::new(""));
+    let stem = desired
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("script");
+    let ext = desired
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("tin");
+    for n in 2..=9999u32 {
+        let candidate = parent.join(format!("{stem}_{n}.{ext}"));
+        if !candidate.exists() && !path_matches_any(&candidate, existing_scripts) {
+            return Some(candidate);
+        }
+    }
+    Some(parent.join(format!("{stem}_new.{ext}")))
+}
+
+/// Create a starter `.tin` file on disk if it does not already exist.
+pub fn ensure_starter_script_file(path: &std::path::Path, mud_name: &str, char_name: &str) {
+    if path.exists() {
+        return;
+    }
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = fs::create_dir_all(parent);
+        }
+    }
+    let _ = fs::write(
+        path,
+        format!("#nop WinTin26 character script: {mud_name} > {char_name}\n"),
+    );
 }

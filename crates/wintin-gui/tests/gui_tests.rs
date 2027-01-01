@@ -103,7 +103,7 @@ fn gui_renders_single_top_row_sidebar_tabs_and_uia_nodes() {
 }
 
 #[test]
-fn gui_password_masking_hides_input_and_shows_badge() {
+fn gui_password_masking_hides_input_and_reports_uia_state() {
     let mut app = WinTinApp::new_headless();
     app.engine
         .create_local_session("demo", "127.0.0.1", 4000)
@@ -122,7 +122,16 @@ fn gui_password_masking_hides_input_and_shows_badge() {
             app,
         );
     harness.run_steps(3);
-    assert!(harness.query_by_label("Password").is_some());
+    assert!(harness.query_by_label("Password").is_none());
+    let status = harness
+        .query_by_label("Session status (demo)")
+        .expect("Session status node must exist");
+    assert!(
+        status
+            .value()
+            .is_some_and(|v| v.contains("password_mode=true")),
+        "UIA status should report password_mode=true"
+    );
 }
 
 #[test]
@@ -483,7 +492,125 @@ fn dry_and_uia_architecture_invariants() {
         Some("lucia")
     );
 
-    // 3. DockState 5-way drop & collapse invariants:
+    // 3. Prompt script changes auto-save to the character's `.tin` script without duplicating
+    // unchanged Global/MUD inherited definitions, and reload cleanly on next launch:
+    {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let tmp_dir = std::env::temp_dir().join("wintin26_autosave_script_test");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let char_script = tmp_dir.join("arctic_payne.tin");
+
+        let mud = MudProfile {
+            name: "Arctic".to_string(),
+            host: "127.0.0.1".to_string(),
+            port,
+            layer: ScriptLayer {
+                script_file: String::new(),
+                commands: "#alias {VK_ADD} {look;down}".to_string(),
+            },
+            characters: vec![CharacterProfile {
+                name: "Payne".to_string(),
+                layer: ScriptLayer {
+                    script_file: char_script.to_string_lossy().to_string(),
+                    commands: String::new(),
+                },
+            }],
+        };
+
+        let mut app = WinTinApp::new_headless();
+        app.launch_spec(mud.resolve_launch(&global, Some(0), false));
+        let payne_id = app.engine.sessions[app.engine.find_session_index("Payne").unwrap()].id;
+        let leaf_id = app.dock.focused_leaf;
+        let salt = format!("pane_{leaf_id}_ses_{payne_id}");
+        let input_id = egui::Id::unique((salt.as_str(), "wintin_command_input"));
+
+        let mut harness = Harness::builder()
+            .with_size(Vec2::new(1100.0, 720.0))
+            .build_ui_state(|ui, state: &mut WinTinApp| state.render_ui(ui), app);
+        harness.run_steps(2);
+
+        // Submit script edits via the live command prompt (UIA SetValue with newline).
+        for cmd in [
+            "#alias {ga} {get all corpse}\n",
+            "#alias {VK_NUMPAD8} {charge north}\n",
+            "#var {role} {healer}\n",
+        ] {
+            harness
+                .input_mut()
+                .events
+                .push(egui::Event::AccessKitActionRequest(
+                    egui::accesskit::ActionRequest {
+                        action: egui::accesskit::Action::SetValue,
+                        target_tree: egui::accesskit::TreeId::ROOT,
+                        target_node: input_id.accesskit_id(),
+                        data: Some(egui::accesskit::ActionData::Value(cmd.into())),
+                    },
+                ));
+            harness.run_steps(2);
+        }
+
+        let saved = std::fs::read_to_string(&char_script).unwrap();
+        assert!(saved.contains("#alias {ga} {get all corpse}"), "saved={saved}");
+        assert!(saved.contains("#alias {VK_NUMPAD8} {charge north}"), "saved={saved}");
+        assert!(saved.contains("#variable {role} {healer}"), "saved={saved}");
+        // Inherited unchanged Global/MUD aliases must NOT be duplicated into the character file.
+        assert!(!saved.contains("VK_NUMPAD2"), "saved={saved}");
+        assert!(!saved.contains("VK_ADD"), "saved={saved}");
+
+        // Deleting a character alias updates the file immediately.
+        harness
+            .input_mut()
+            .events
+            .push(egui::Event::AccessKitActionRequest(
+                egui::accesskit::ActionRequest {
+                    action: egui::accesskit::Action::SetValue,
+                    target_tree: egui::accesskit::TreeId::ROOT,
+                    target_node: input_id.accesskit_id(),
+                    data: Some(egui::accesskit::ActionData::Value("#unalias {ga}\n".into())),
+                },
+            ));
+        harness.run_steps(2);
+        let saved_after_del = std::fs::read_to_string(&char_script).unwrap();
+        assert!(!saved_after_del.contains("{ga}"), "saved_after_del={saved_after_del}");
+        assert!(saved_after_del.contains("#alias {VK_NUMPAD8} {charge north}"));
+
+        // Re-launching a fresh app reloads the auto-saved character overrides over Global/MUD.
+        let mut app2 = WinTinApp::new_headless();
+        app2.launch_spec(mud.resolve_launch(&global, Some(0), false));
+        let ses_idx2 = app2.engine.find_session_index("Payne").unwrap();
+        assert_eq!(
+            app2.engine
+                .list_aliases(Some(ses_idx2))
+                .search_begin("VK_NUMPAD8", wintin_core::ListMode::Alpha)
+                .map(|n| n.right.as_str()),
+            Some("charge north")
+        );
+        assert_eq!(
+            app2.engine
+                .list_aliases(Some(ses_idx2))
+                .search_begin("VK_NUMPAD2", wintin_core::ListMode::Alpha)
+                .map(|n| n.right.as_str()),
+            Some("south")
+        );
+        assert_eq!(
+            app2.engine
+                .list_vars(Some(ses_idx2))
+                .search_begin("role", wintin_core::ListMode::Alpha)
+                .map(|n| n.right.as_str()),
+            Some("healer")
+        );
+        assert!(app2
+            .engine
+            .list_aliases(Some(ses_idx2))
+            .search_exact("ga")
+            .is_none());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    // 4. DockState 5-way drop & collapse invariants:
     let mut dock = DockState::default();
     dock.open_or_focus(TabId::Session(1));
     dock.open_or_focus(TabId::Session(2));
@@ -515,6 +642,30 @@ fn dry_and_uia_architecture_invariants() {
     dock.remove_tab(&TabId::Session(2));
     assert!(matches!(dock.root, DockNode::Leaf { .. }));
     assert_eq!(dock.all_tabs(), vec![TabId::Session(1)]);
+
+    // 4. Default per-character Windows-safe script naming & deconfliction:
+    use wintin_gui::storage::{
+        default_character_script_path_in, detect_script_conflict, sanitize_windows_filename_part,
+    };
+    assert_eq!(
+        sanitize_windows_filename_part("Arctic: MUD/2026*"),
+        "arctic_mud_2026"
+    );
+    assert_eq!(sanitize_windows_filename_part("CON"), "_con");
+    let tmp = std::env::temp_dir().join("wintin26_script_conflict_test");
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let p1 = default_character_script_path_in(&tmp, "Arctic MUD", "Payne");
+    assert_eq!(p1.file_name().unwrap(), "arctic_mud_payne.tin");
+    assert_eq!(detect_script_conflict(&p1, &[]), None);
+    // Conflict against another profile's assigned script:
+    let suggested = detect_script_conflict(&p1, &[p1.to_string_lossy().to_string()]).unwrap();
+    assert_eq!(suggested.file_name().unwrap(), "arctic_mud_payne_2.tin");
+    // Conflict against an existing file on disk:
+    std::fs::write(&p1, "#nop existing\n").unwrap();
+    let suggested_disk = detect_script_conflict(&p1, &[]).unwrap();
+    assert_eq!(suggested_disk.file_name().unwrap(), "arctic_mud_payne_2.tin");
+    let _ = std::fs::remove_dir_all(&tmp);
 }
 
 /// Optional visual inspection render test into `WINTIN_RENDER_DIR`.

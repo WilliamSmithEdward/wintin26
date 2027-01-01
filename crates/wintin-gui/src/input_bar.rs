@@ -2,8 +2,11 @@
 //! completion, Shift+Enter multi-line batching, password masking, WinTin `VK_*`
 //! key macros, and full Windows UIA / AccessKit automation support.
 
-use crate::theme::{chip, input_box_frame, surface_frame, ThemePalette};
-use egui::{Align2, FontId, Id, Key, Margin, Modifiers, RichText, Sense, Ui, Vec2};
+use crate::theme::{card_frame, ThemePalette};
+use egui::{
+    Align2, CornerRadius, FontId, Id, Key, Modifiers, Pos2, Rect, RichText, Sense, Stroke, Ui,
+    Vec2,
+};
 use std::collections::VecDeque;
 use wintin_core::WinTinEngine;
 
@@ -215,6 +218,16 @@ fn detect_physical_numpad_vk(key: Key) -> Option<(&'static str, &'static str)> {
     }
 }
 
+/// Compute the exact pixel height of the command input bar for `font_size` so
+/// the input box always has exact 8px equidistant margins on all four sides
+/// with zero bottom clipping at any font size or DPI.
+pub fn input_bar_height(ui: &Ui, font_size: f32) -> f32 {
+    let font = FontId::monospace(font_size.clamp(12.5, 18.0));
+    let line_h = ui.fonts_mut(|f| f.row_height(&font)).ceil().max(18.0);
+    // 8px outer margin top/bottom (16) + 7px inner padding top/bottom (14) + 2px stroke (2)
+    line_h + 32.0
+}
+
 /// Render a command input bar scoped to `ses_idx` (works in both main tabs and detached OS windows).
 #[allow(clippy::too_many_arguments)]
 pub fn show_input_bar(
@@ -373,198 +386,237 @@ pub fn show_input_bar(
         });
     }
 
-    surface_frame(palette, Margin::same(8)).show(ui, |ui| {
-        ui.set_min_size(ui.available_size());
-        ui.horizontal_centered(|ui| {
-            if password_mode {
-                chip(ui, "Password", palette.muted_fg(), palette);
-            }
+    let bar_rect = ui.max_rect();
+    ui.painter()
+        .rect_filled(bar_rect, 0.0, palette.surface_bg());
+    ui.painter().line_segment(
+        [
+            Pos2::new(bar_rect.min.x, bar_rect.min.y + 0.5),
+            Pos2::new(bar_rect.max.x, bar_rect.min.y + 0.5),
+        ],
+        Stroke::new(1.0, palette.border()),
+    );
 
-            let is_focused = ui.memory(|m| m.has_focus(input_id));
-            if modal_open && is_focused {
-                ui.memory_mut(|m| m.surrender_focus(input_id));
-            }
+    let outer_margin = 8.0f32;
+    let box_rect = bar_rect.shrink(outer_margin);
 
-            let mut submit_now = false;
-            let mut insert_newline = false;
-            let mut move_cursor_end = std::mem::take(&mut state.move_cursor_to_end);
+    let is_focused = ui.memory(|m| m.has_focus(input_id));
+    if modal_open && is_focused {
+        ui.memory_mut(|m| m.surrender_focus(input_id));
+    }
 
-            if is_focused && !modal_open {
-                let (enter, shift_enter, up, down, tab, esc) = ui.input_mut(|i| {
-                    let shift = i.modifiers.shift;
-                    let shift_enter = shift && i.consume_key(Modifiers::SHIFT, Key::Enter);
-                    let enter = !shift && i.consume_key(Modifiers::NONE, Key::Enter);
-                    let up = !password_mode && i.consume_key(Modifiers::NONE, Key::ArrowUp);
-                    let down = !password_mode && i.consume_key(Modifiers::NONE, Key::ArrowDown);
-                    let tab = !password_mode && i.consume_key(Modifiers::NONE, Key::Tab);
-                    let esc = i.consume_key(Modifiers::NONE, Key::Escape);
-                    (enter, shift_enter, up, down, tab, esc)
-                });
+    let mut submit_now = false;
+    let mut insert_newline = false;
+    let mut move_cursor_end = std::mem::take(&mut state.move_cursor_to_end);
 
-                if shift_enter && !password_mode {
-                    insert_newline = true;
-                } else if enter {
-                    submit_now = true;
-                } else if up {
-                    state.reset_tab_cycle();
-                    state.navigate_history(engine, ses_idx, true);
-                    move_cursor_end = true;
-                } else if down {
-                    state.reset_tab_cycle();
-                    state.navigate_history(engine, ses_idx, false);
-                    move_cursor_end = true;
-                } else if tab {
-                    state.apply_tab_complete(engine);
-                    move_cursor_end = true;
-                } else if esc {
-                    state.text.clear();
-                    state.reset_history_nav();
-                    state.reset_tab_cycle();
-                }
-            } else if !modal_open && !ui.ctx().egui_wants_keyboard_input() && !state.text.is_empty()
-            {
-                // UIA automation path: `ValuePattern.SetValue("cmd")` without focusing, followed by Enter.
-                if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
-                    submit_now = true;
-                }
-            }
-
-            if insert_newline {
-                state.text.push('\n');
-                move_cursor_end = true;
-            }
-
-            let avail_w = ui.available_width().max(120.0);
-            let is_multiline = !password_mode && state.text.contains('\n');
-            let input_hint = if password_mode { "Password" } else { "" };
-            let response = input_box_frame(palette, is_focused && !modal_open)
-                .show(ui, |ui| {
-                    let inner_w = (avail_w - 20.0).max(80.0);
-                    let font = FontId::monospace(font_size.clamp(12.5, 18.0));
-                    if is_multiline {
-                        ui.add_sized(
-                            Vec2::new(inner_w, 48.0),
-                            egui::TextEdit::multiline(&mut state.text)
-                                .id(input_id)
-                                .frame(egui::Frame::NONE)
-                                .interactive(!modal_open)
-                                .font(font)
-                                .desired_width(inner_w)
-                                .lock_focus(true)
-                                .hint_text(input_hint),
-                        )
-                    } else {
-                        let line_h = ui.fonts_mut(|f| f.row_height(&font)).max(18.0);
-                        ui.add_sized(
-                            Vec2::new(inner_w, line_h),
-                            egui::TextEdit::singleline(&mut state.text)
-                                .id(input_id)
-                                .frame(egui::Frame::NONE)
-                                .interactive(!modal_open)
-                                .password(password_mode)
-                                .align(Align2::LEFT_CENTER)
-                                .font(font)
-                                .desired_width(inner_w)
-                                .lock_focus(true)
-                                .hint_text(input_hint),
-                        )
-                    }
-                })
-                .inner;
-            let acc_label = match session_name {
-                Some(name) => format!("Command input ({name})"),
-                None => "Command input".to_string(),
-            };
-            ui.ctx().accesskit_node_builder(input_id, |node| {
-                node.set_label(acc_label);
-            });
-
-            if response.changed() {
-                state.reset_tab_cycle();
-                if state.history_index.is_some() {
-                    state.history_index = None;
-                }
-            }
-
-            if move_cursor_end {
-                let char_len = state.text.chars().count();
-                if let Some(mut edit_state) = egui::TextEdit::load_state(ui.ctx(), input_id) {
-                    let ccursor = egui::text::CCursor::new(char_len);
-                    edit_state
-                        .cursor
-                        .set_char_range(Some(egui::text::CCursorRange::one(ccursor)));
-                    edit_state.store(ui.ctx(), input_id);
-                }
-            }
-
-            if state.request_focus && !modal_open {
-                response.request_focus();
-                state.request_focus = false;
-            }
-
-            // Keep an invisible zero-footprint AccessKit `Send` invoke target so
-            // Cubit/UIA `SetValue` + `Invoke("Send")` keeps working with zero visual clutter.
-            let send_id = Id::unique((id_salt, "wintin_uia_send"));
-            let send_rect = egui::Rect::from_min_size(response.rect.right_center(), Vec2::ZERO);
-            let send_resp = ui.interact(send_rect, send_id, Sense::click());
-            ui.ctx().accesskit_node_builder(send_id, |node| {
-                node.set_role(egui::accesskit::Role::Button);
-                node.set_label("Send");
-            });
-            if !modal_open && send_resp.clicked() {
-                submit_now = true;
-            }
-
-            if let Some(lines) = uia_submitted_lines {
-                if !password_mode {
-                    for l in &lines {
-                        state.record_local_history(l);
-                    }
-                }
-                state.text.clear();
-                state.reset_history_nav();
-                state.reset_tab_cycle();
-                actions.push(InputBarAction::SubmitLines(lines));
-            } else if submit_now {
-                let raw = std::mem::take(&mut state.text);
-                state.reset_history_nav();
-                state.reset_tab_cycle();
-                let lines: Vec<String> = if raw.is_empty() {
-                    vec![String::new()]
-                } else {
-                    raw.lines()
-                        .map(|l| l.trim_end_matches('\r').to_string())
-                        .collect()
-                };
-                if !password_mode {
-                    for l in &lines {
-                        state.record_local_history(l);
-                    }
-                }
-                actions.push(InputBarAction::SubmitLines(lines));
-                state.request_focus = true;
-            }
+    if is_focused && !modal_open {
+        let (enter, shift_enter, up, down, tab, esc) = ui.input_mut(|i| {
+            let shift = i.modifiers.shift;
+            let shift_enter = shift && i.consume_key(Modifiers::SHIFT, Key::Enter);
+            let enter = !shift && i.consume_key(Modifiers::NONE, Key::Enter);
+            let up = !password_mode && i.consume_key(Modifiers::NONE, Key::ArrowUp);
+            let down = !password_mode && i.consume_key(Modifiers::NONE, Key::ArrowDown);
+            let tab = !password_mode && i.consume_key(Modifiers::NONE, Key::Tab);
+            let esc = i.consume_key(Modifiers::NONE, Key::Escape);
+            (enter, shift_enter, up, down, tab, esc)
         });
 
-        if state.tab_matches.len() > 1 {
-            ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                for (idx, word) in state.tab_matches.iter().take(8).enumerate() {
-                    let selected = idx == state.tab_index;
-                    let txt = RichText::new(word).small().color(if selected {
-                        palette.terminal_fg()
-                    } else {
-                        palette.muted_fg()
-                    });
-                    if ui.selectable_label(selected, txt).clicked() {
-                        state.tab_index = idx;
-                        state.text = format!("{}{}", state.tab_base_prefix, word);
-                        state.request_focus = true;
-                    }
-                }
-            });
+        if shift_enter && !password_mode {
+            insert_newline = true;
+        } else if enter {
+            submit_now = true;
+        } else if up {
+            state.reset_tab_cycle();
+            state.navigate_history(engine, ses_idx, true);
+            move_cursor_end = true;
+        } else if down {
+            state.reset_tab_cycle();
+            state.navigate_history(engine, ses_idx, false);
+            move_cursor_end = true;
+        } else if tab {
+            state.apply_tab_complete(engine);
+            move_cursor_end = true;
+        } else if esc {
+            state.text.clear();
+            state.reset_history_nav();
+            state.reset_tab_cycle();
         }
+    } else if !modal_open && !ui.ctx().egui_wants_keyboard_input() && !state.text.is_empty() {
+        // UIA automation path: `ValuePattern.SetValue("cmd")` without focusing, followed by Enter.
+        if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
+            submit_now = true;
+        }
+    }
+
+    if insert_newline {
+        state.text.push('\n');
+        move_cursor_end = true;
+    }
+
+    let box_stroke = if is_focused && !modal_open {
+        Stroke::new(2.0, palette.highlight_border())
+    } else {
+        Stroke::new(1.0, palette.border())
+    };
+    ui.painter()
+        .rect_filled(box_rect, CornerRadius::same(6), palette.terminal_bg());
+    ui.painter().rect_stroke(
+        box_rect,
+        CornerRadius::same(6),
+        box_stroke,
+        egui::StrokeKind::Inside,
+    );
+
+    let font = FontId::monospace(font_size.clamp(12.5, 18.0));
+    let line_h = ui.fonts_mut(|f| f.row_height(&font)).ceil().max(18.0);
+    let inner_x_pad = 10.0f32;
+    let inner_w = (box_rect.width() - inner_x_pad * 2.0).max(40.0);
+    let text_top = (box_rect.center().y - line_h * 0.5).round();
+    let text_rect = Rect::from_min_size(
+        Pos2::new(box_rect.min.x + inner_x_pad, text_top),
+        Vec2::new(inner_w, line_h),
+    );
+    let is_multiline = !password_mode && state.text.contains('\n');
+    let input_hint = if password_mode { "Password" } else { "" };
+
+    let response = ui
+        .scope_builder(egui::UiBuilder::new().max_rect(text_rect), |ui| {
+            if is_multiline {
+                ui.add_sized(
+                    Vec2::new(inner_w, line_h),
+                    egui::TextEdit::multiline(&mut state.text)
+                        .id(input_id)
+                        .frame(egui::Frame::NONE)
+                        .interactive(!modal_open)
+                        .font(font)
+                        .desired_width(inner_w)
+                        .lock_focus(true)
+                        .hint_text(input_hint),
+                )
+            } else {
+                ui.add_sized(
+                    Vec2::new(inner_w, line_h),
+                    egui::TextEdit::singleline(&mut state.text)
+                        .id(input_id)
+                        .frame(egui::Frame::NONE)
+                        .interactive(!modal_open)
+                        .password(password_mode)
+                        .align(Align2::LEFT_CENTER)
+                        .font(font)
+                        .desired_width(inner_w)
+                        .lock_focus(true)
+                        .hint_text(input_hint),
+                )
+            }
+        })
+        .inner;
+
+    // Clicking anywhere inside the padded box focuses the TextEdit cleanly.
+    let box_click = ui.interact(box_rect, Id::unique((id_salt, "box_focus")), Sense::click());
+    if !modal_open && box_click.clicked() {
+        response.request_focus();
+    }
+
+    let acc_label = match session_name {
+        Some(name) => format!("Command input ({name})"),
+        None => "Command input".to_string(),
+    };
+    ui.ctx().accesskit_node_builder(input_id, |node| {
+        node.set_label(acc_label);
     });
+
+    if response.changed() {
+        state.reset_tab_cycle();
+        if state.history_index.is_some() {
+            state.history_index = None;
+        }
+    }
+
+    if move_cursor_end {
+        let char_len = state.text.chars().count();
+        if let Some(mut edit_state) = egui::TextEdit::load_state(ui.ctx(), input_id) {
+            let ccursor = egui::text::CCursor::new(char_len);
+            edit_state
+                .cursor
+                .set_char_range(Some(egui::text::CCursorRange::one(ccursor)));
+            edit_state.store(ui.ctx(), input_id);
+        }
+    }
+
+    if state.request_focus && !modal_open {
+        response.request_focus();
+        state.request_focus = false;
+    }
+
+    // Keep an invisible zero-footprint AccessKit `Send` invoke target so
+    // Cubit/UIA `SetValue` + `Invoke("Send")` keeps working with zero visual clutter.
+    let send_id = Id::unique((id_salt, "wintin_uia_send"));
+    let send_rect = Rect::from_min_size(box_rect.right_center(), Vec2::ZERO);
+    let send_resp = ui.interact(send_rect, send_id, Sense::click());
+    ui.ctx().accesskit_node_builder(send_id, |node| {
+        node.set_role(egui::accesskit::Role::Button);
+        node.set_label("Send");
+    });
+    if !modal_open && send_resp.clicked() {
+        submit_now = true;
+    }
+
+    if let Some(lines) = uia_submitted_lines {
+        if !password_mode {
+            for l in &lines {
+                state.record_local_history(l);
+            }
+        }
+        state.text.clear();
+        state.reset_history_nav();
+        state.reset_tab_cycle();
+        actions.push(InputBarAction::SubmitLines(lines));
+    } else if submit_now {
+        let raw = std::mem::take(&mut state.text);
+        state.reset_history_nav();
+        state.reset_tab_cycle();
+        let lines: Vec<String> = if raw.is_empty() {
+            vec![String::new()]
+        } else {
+            raw.lines()
+                .map(|l| l.trim_end_matches('\r').to_string())
+                .collect()
+        };
+        if !password_mode {
+            for l in &lines {
+                state.record_local_history(l);
+            }
+        }
+        actions.push(InputBarAction::SubmitLines(lines));
+        state.request_focus = true;
+    }
+
+    if state.tab_matches.len() > 1 && !password_mode && !modal_open {
+        let anchor_pos = Pos2::new(box_rect.min.x, box_rect.min.y - 6.0);
+        egui::Area::new(Id::unique((id_salt, "tab_matches_popup")))
+            .order(egui::Order::Foreground)
+            .fixed_pos(anchor_pos)
+            .pivot(Align2::LEFT_BOTTOM)
+            .show(ui.ctx(), |ui| {
+                card_frame(palette).show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        for (idx, word) in state.tab_matches.iter().take(8).enumerate() {
+                            let selected = idx == state.tab_index;
+                            let txt = RichText::new(word).small().color(if selected {
+                                palette.terminal_fg()
+                            } else {
+                                palette.muted_fg()
+                            });
+                            if ui.selectable_label(selected, txt).clicked() {
+                                state.tab_index = idx;
+                                state.text = format!("{}{}", state.tab_base_prefix, word);
+                                state.request_focus = true;
+                            }
+                        }
+                    });
+                });
+            });
+    }
 
     actions
 }
