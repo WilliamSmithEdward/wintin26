@@ -699,15 +699,22 @@ impl WinTinApp {
                     } else if !ui.input(|i| i.pointer.primary_down()) {
                         // Tear off a session tab into a detached OS window when dropped outside the main window.
                         if let Some((_src, TabId::Session(ses_id))) = self.dock.dragging_tab.take() {
-                            let hover = ui.input(|i| i.pointer.hover_pos());
-                            let latest = ui.input(|i| i.pointer.latest_pos());
-                            let outside = hover.is_none()
-                                || latest.is_none_or(|p| !ctx.content_rect().shrink(4.0).contains(p));
+                            let (outside, global_cursor) = self.is_cursor_outside_main(&ctx);
                             if outside {
-                                if let (Some(main_rect), Some(p)) = (self.main_inner_rect, latest) {
+                                if let Some(gp) = global_cursor {
                                     self.detached_positions.insert(
                                         ses_id,
-                                        Pos2::new(main_rect.min.x + p.x - 120.0, main_rect.min.y + p.y - 24.0),
+                                        Pos2::new(gp.x - 120.0, gp.y - 24.0),
+                                    );
+                                } else if let (Some(main_rect), Some(p)) =
+                                    (self.main_inner_rect, ui.input(|i| i.pointer.latest_pos()))
+                                {
+                                    self.detached_positions.insert(
+                                        ses_id,
+                                        Pos2::new(
+                                            main_rect.min.x + p.x - 120.0,
+                                            main_rect.min.y + p.y - 24.0,
+                                        ),
                                     );
                                 }
                                 pending_detach = Some(ses_id);
@@ -723,9 +730,27 @@ impl WinTinApp {
                 }
             });
 
-        // Paint subtle floating drag ghost pill while dragging a tab in the main window.
+        // Visual feedback while dragging a tab:
+        // - Inside main window: subtle floating drag ghost pill.
+        // - Outside main window (session tab): darken main window + highlight border to indicate pop-out.
         if let Some((_, ref drag_tab)) = self.dock.dragging_tab {
-            if let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) {
+            ctx.request_repaint();
+            let is_session = matches!(drag_tab, TabId::Session(_));
+            let (outside, _) = self.is_cursor_outside_main(&ctx);
+            if is_session && outside {
+                let r = ctx.content_rect();
+                let layer = ctx.layer_painter(egui::LayerId::new(
+                    egui::Order::Foreground,
+                    Id::unique("wintin_tab_popout_overlay"),
+                ));
+                layer.rect_filled(r, 0.0, self.palette.backdrop_fill());
+                layer.rect_stroke(
+                    r.shrink(2.0),
+                    CornerRadius::same(4),
+                    Stroke::new(2.0, self.palette.highlight_border()),
+                    egui::StrokeKind::Inside,
+                );
+            } else if let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) {
                 let (label, _, _) = self.tab_display_info(drag_tab);
                 let layer = ctx.layer_painter(egui::LayerId::new(
                     egui::Order::Tooltip,
@@ -762,15 +787,18 @@ impl WinTinApp {
             }
         }
 
-        // Paint subtle vertically centered resize grip on the sidebar divider.
+        // Paint subtle vertically centered resize grip on the sidebar divider
+        // (`Order::Background` keeps it above the panels but strictly behind the
+        // `Order::Middle` modal backdrop and `Order::Foreground` Profiles modal).
         if let Some(center) = sidebar_divider_center {
-            let near_divider = ctx.input(|i| {
-                i.pointer
-                    .hover_pos()
-                    .is_some_and(|p| (p.x - center.x).abs() <= 6.0)
-            });
+            let near_divider = !self.sidebar.show_profiles_modal
+                && ctx.input(|i| {
+                    i.pointer
+                        .hover_pos()
+                        .is_some_and(|p| (p.x - center.x).abs() <= 6.0)
+                });
             let layer = ctx.layer_painter(egui::LayerId::new(
-                egui::Order::Foreground,
+                egui::Order::Background,
                 Id::unique("wintin_sidebar_resize_grip"),
             ));
             paint_resize_grip(&layer, center, true, near_divider, &self.palette);
@@ -1649,6 +1677,22 @@ impl WinTinApp {
             self.settings.font_size = 15.0;
             self.save_settings_if_enabled();
         }
+    }
+
+    /// Check whether the pointer is currently outside the main OS window (using live
+    /// OS cursor coordinates when available, with an egui fallback for headless tests).
+    fn is_cursor_outside_main(&self, ctx: &Context) -> (bool, Option<Pos2>) {
+        if let (Some(main_rect), Some(gp)) = (
+            self.main_inner_rect,
+            get_global_cursor_pos(ctx.pixels_per_point()),
+        ) {
+            return (!main_rect.shrink(4.0).contains(gp), Some(gp));
+        }
+        let hover = ctx.input(|i| i.pointer.hover_pos());
+        let latest = ctx.input(|i| i.pointer.latest_pos());
+        let outside =
+            hover.is_none() || latest.is_none_or(|p| !ctx.content_rect().shrink(4.0).contains(p));
+        (outside, None)
     }
 
     fn save_settings_if_enabled(&self) {
