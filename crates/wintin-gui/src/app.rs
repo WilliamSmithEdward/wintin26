@@ -36,6 +36,19 @@ use wintin_core::{EngineEvent, ScreenBuffer, WinTinEngine, WIN_INPUT, WIN_MAIN};
 /// Maximum plain-text lines exposed via each session's UIA `Terminal output` node.
 const UIA_TRANSCRIPT_TAIL_LINES: usize = 80;
 
+#[derive(Debug, Clone, Default)]
+struct UiaSessionCache {
+    buffer_version: u64,
+    connected: bool,
+    unread_lines: usize,
+    password_mode: bool,
+    tick_sec: Option<u64>,
+    panel0: String,
+    panel1: String,
+    status_val: String,
+    transcript: String,
+}
+
 /// Top-level WinTin26 GUI application.
 pub struct WinTinApp {
     pub engine: WinTinEngine,
@@ -49,6 +62,7 @@ pub struct WinTinApp {
     pub session_terminal_states: HashMap<u64, TerminalViewState>,
     pub session_input_states: HashMap<u64, InputBarState>,
     pub session_titles: HashMap<u64, String>,
+    session_uia_cache: HashMap<u64, UiaSessionCache>,
     pub detached_sessions: BTreeSet<u64>,
     pub detached_positions: HashMap<u64, Pos2>,
     pub detached_drag: Option<(u64, Pos2)>,
@@ -134,6 +148,7 @@ impl WinTinApp {
             session_terminal_states: HashMap::new(),
             session_input_states: HashMap::new(),
             session_titles: HashMap::new(),
+            session_uia_cache: HashMap::new(),
             detached_sessions: BTreeSet::new(),
             detached_positions: HashMap::new(),
             detached_drag: None,
@@ -184,6 +199,8 @@ impl WinTinApp {
         self.session_input_states
             .retain(|id, _| live_ids.contains(id));
         self.session_titles.retain(|id, _| live_ids.contains(id));
+        self.session_uia_cache
+            .retain(|id, _| live_ids.contains(id));
 
         // Remove dock tabs for closed or detached sessions, and closed child windows.
         for tab in self.dock.all_tabs() {
@@ -230,11 +247,34 @@ impl WinTinApp {
         }
     }
 
-    /// Poll background TCP sockets and advance the 1-second WinTin ticker.
+    /// Poll background TCP sockets (coalescing burst chunks per session) and advance the 1-second WinTin ticker.
     pub fn poll_background(&mut self) {
-        let mut incoming = Vec::new();
+        let mut incoming: Vec<NetMessage> = Vec::new();
         while let Ok(msg) = self.net_rx.try_recv() {
-            incoming.push(msg);
+            // Coalesce consecutive Data chunks for the same session so burst packets
+            // (e.g. combat spam or `who` lists) are processed in one pass.
+            if let NetMessage::Data {
+                session_name,
+                bytes,
+            } = msg
+            {
+                if let Some(NetMessage::Data {
+                    session_name: prev_name,
+                    bytes: prev_bytes,
+                }) = incoming.last_mut()
+                {
+                    if prev_name == &session_name {
+                        prev_bytes.extend_from_slice(&bytes);
+                        continue;
+                    }
+                }
+                incoming.push(NetMessage::Data {
+                    session_name,
+                    bytes,
+                });
+            } else {
+                incoming.push(msg);
+            }
         }
 
         for msg in incoming {
@@ -914,6 +954,34 @@ impl WinTinApp {
         );
         let input_rect = Rect::from_min_max(Pos2::new(rect.min.x, term_rect.max.y), rect.max);
 
+        // Process command input BEFORE painting the terminal viewport so local command
+        // echo appears in the exact same frame (0-frame echo latency) and TCP packets
+        // hit the wire immediately before GPU rendering completes.
+        ui.scope_builder(egui::UiBuilder::new().max_rect(input_rect), |ui| {
+            let mut input_state = self
+                .session_input_states
+                .remove(&ses_id)
+                .unwrap_or_default();
+            let input_actions = show_input_bar(
+                ui,
+                &self.engine,
+                Some(ses_idx),
+                salt,
+                &mut input_state,
+                &self.palette,
+                self.settings.font_size,
+                self.sidebar.show_profiles_modal,
+            );
+            self.session_input_states.insert(ses_id, input_state);
+            if !input_actions.is_empty() {
+                self.handle_input_actions(Some(&ses_name), Some(ses_id), input_actions);
+                ctx.request_repaint();
+            }
+        });
+
+        let Some(ses_idx) = self.engine.find_session_by_id(ses_id) else {
+            return;
+        };
         ui.scope_builder(egui::UiBuilder::new().max_rect(term_rect), |ui| {
             ui.set_clip_rect(term_rect);
             self.auto_fit_wrap_width(ui);
@@ -933,27 +1001,9 @@ impl WinTinApp {
             );
             self.session_terminal_states.insert(ses_id, view_state);
             self.last_visible_rows = visible_rows;
-            expose_session_uia_nodes(ui, &self.engine, ses_idx, salt);
+            let cache = self.session_uia_cache.entry(ses_id).or_default();
+            expose_session_uia_nodes(ui, &self.engine, ses_idx, salt, cache);
             self.handle_terminal_actions(ctx, Some(ses_idx), WIN_MAIN, term_actions);
-        });
-
-        ui.scope_builder(egui::UiBuilder::new().max_rect(input_rect), |ui| {
-            let mut input_state = self
-                .session_input_states
-                .remove(&ses_id)
-                .unwrap_or_default();
-            let input_actions = show_input_bar(
-                ui,
-                &self.engine,
-                Some(ses_idx),
-                salt,
-                &mut input_state,
-                &self.palette,
-                self.settings.font_size,
-                self.sidebar.show_profiles_modal,
-            );
-            self.session_input_states.insert(ses_id, input_state);
-            self.handle_input_actions(Some(&ses_name), Some(ses_id), input_actions);
         });
     }
 
@@ -1610,7 +1660,14 @@ impl eframe::App for WinTinApp {
 
 /// Expose structured read-only Windows UIA / AccessKit nodes for a live MUD session
 /// so AI agents (such as Cubit) can read game state and recent plain-text output directly.
-fn expose_session_uia_nodes(ui: &mut Ui, engine: &WinTinEngine, ses_idx: usize, salt: &str) {
+/// Results are cached per-session by `(buffer.version(), status_fields)` for zero steady-state allocation.
+fn expose_session_uia_nodes(
+    ui: &mut Ui,
+    engine: &WinTinEngine,
+    ses_idx: usize,
+    salt: &str,
+    cache: &mut UiaSessionCache,
+) {
     let Some(ses) = engine.sessions.get(ses_idx) else {
         return;
     };
@@ -1621,34 +1678,57 @@ fn expose_session_uia_nodes(ui: &mut Ui, engine: &WinTinEngine, ses_idx: usize, 
     let _ = ui.interact(rect, status_id, Sense::hover());
     let _ = ui.interact(rect, output_id, Sense::hover());
 
-    let last_nonempty = ses
-        .buffer
-        .lines()
-        .iter()
-        .rev()
-        .find(|l| !l.plain.trim().is_empty())
-        .map(|l| l.plain.as_str())
-        .unwrap_or("");
-    let status_val = format!(
-        "session={}; host={}:{}; connected={}; password_mode={}; lines={}; unread={}; tick={}; panel1={}; panel2={}; prompt={}",
-        ses.name,
-        ses.host,
-        ses.port,
-        ses.connected,
-        engine.is_password_mode_for(Some(ses_idx)),
-        ses.buffer.len(),
-        ses.unread_lines,
-        if ses.tickstatus {
-            engine.sec_to_tick.to_string()
-        } else {
-            "off".to_string()
-        },
-        engine.panels[0],
-        engine.panels[1],
-        last_nonempty
-    );
+    let buf_ver = ses.buffer.version();
+    let pw = engine.is_password_mode_for(Some(ses_idx));
+    let tick_sec = ses.tickstatus.then_some(engine.sec_to_tick);
 
-    let transcript = tail_plain_transcript(&ses.buffer, UIA_TRANSCRIPT_TAIL_LINES);
+    if cache.buffer_version != buf_ver
+        || cache.connected != ses.connected
+        || cache.unread_lines != ses.unread_lines
+        || cache.password_mode != pw
+        || cache.tick_sec != tick_sec
+        || cache.panel0 != engine.panels[0]
+        || cache.panel1 != engine.panels[1]
+        || cache.status_val.is_empty()
+    {
+        let last_nonempty = ses
+            .buffer
+            .lines()
+            .iter()
+            .rev()
+            .find(|l| !l.plain.trim().is_empty())
+            .map(|l| l.plain.as_str())
+            .unwrap_or("");
+        cache.status_val = format!(
+            "session={}; host={}:{}; connected={}; password_mode={}; lines={}; unread={}; tick={}; panel1={}; panel2={}; prompt={}",
+            ses.name,
+            ses.host,
+            ses.port,
+            ses.connected,
+            pw,
+            ses.buffer.len(),
+            ses.unread_lines,
+            tick_sec
+                .map(|t| t.to_string())
+                .unwrap_or_else(|| "off".to_string()),
+            engine.panels[0],
+            engine.panels[1],
+            last_nonempty
+        );
+        if cache.buffer_version != buf_ver || cache.transcript.is_empty() {
+            cache.transcript = tail_plain_transcript(&ses.buffer, UIA_TRANSCRIPT_TAIL_LINES);
+        }
+        cache.buffer_version = buf_ver;
+        cache.connected = ses.connected;
+        cache.unread_lines = ses.unread_lines;
+        cache.password_mode = pw;
+        cache.tick_sec = tick_sec;
+        cache.panel0 = engine.panels[0].clone();
+        cache.panel1 = engine.panels[1].clone();
+    }
+
+    let status_val = cache.status_val.clone();
+    let transcript = cache.transcript.clone();
     let status_label = format!("Session status ({})", ses.name);
     let output_label = format!("Terminal output ({})", ses.name);
 

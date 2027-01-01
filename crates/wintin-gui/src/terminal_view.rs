@@ -14,6 +14,7 @@ use egui::{
     text::LayoutJob,
 };
 use std::collections::HashMap;
+use std::sync::Arc;
 use wintin_core::{ScreenBuffer, ScreenLine, SearchMatch};
 
 /// Character cell position inside a `ScreenBuffer`.
@@ -55,6 +56,10 @@ pub struct TerminalViewState {
     pub search_current: usize,
     pub search_dirty: bool,
     pub focus_search_next: bool,
+
+    // Per-line shaped Galley cache for O(1) steady-state frame rendering.
+    galley_cache_key: (u32, bool, [u8; 3]),
+    galley_cache: HashMap<u64, (usize, usize, Arc<egui::Galley>)>,
 }
 
 impl Default for TerminalViewState {
@@ -76,6 +81,8 @@ impl Default for TerminalViewState {
             search_current: 0,
             search_dirty: false,
             focus_search_next: false,
+            galley_cache_key: (0, false, [0, 0, 0]),
+            galley_cache: HashMap::new(),
         }
     }
 }
@@ -218,6 +225,14 @@ pub fn show_terminal_viewport(
     let mut actions = Vec::new();
     state.sync_buffer_changes(buffer);
 
+    let cache_key = (font_size.to_bits(), raw_ansi_mode, palette.terminal_fg);
+    if state.galley_cache_key != cache_key {
+        state.galley_cache.clear();
+        state.galley_cache_key = cache_key;
+    } else if state.galley_cache.len() > 512 {
+        state.galley_cache.clear();
+    }
+
     let mono_font = FontId::monospace(font_size);
     let bold_font = FontId::new(font_size, FontFamily::Name(MONO_BOLD_FAMILY.into()));
     let (char_width, base_height) = ui.fonts_mut(|f| {
@@ -331,11 +346,16 @@ pub fn show_terminal_viewport(
                 &mut actions,
             );
 
+            let abs_line_id = buffer.purged_lines() + row_idx as u64;
+            let cacheable = row_idx + 1 < total_rows;
+
             paint_terminal_line(
                 ui,
                 rect,
                 text_origin,
                 row_idx,
+                abs_line_id,
+                cacheable,
                 line,
                 palette,
                 &mono_font,
@@ -345,6 +365,7 @@ pub fn show_terminal_viewport(
                 raw_ansi_mode,
                 selection_range,
                 matches_by_row.get(&row_idx),
+                &mut state.galley_cache,
             );
 
             response.context_menu(|ui| {
@@ -526,6 +547,8 @@ fn paint_terminal_line(
     row_rect: Rect,
     text_origin: Pos2,
     row_idx: usize,
+    abs_line_id: u64,
+    cacheable: bool,
     line: &ScreenLine,
     palette: &ThemePalette,
     mono_font: &FontId,
@@ -535,6 +558,7 @@ fn paint_terminal_line(
     raw_ansi_mode: bool,
     selection_range: Option<(CellPos, CellPos)>,
     search_hits: Option<&Vec<(usize, usize, bool)>>,
+    galley_cache: &mut HashMap<u64, (usize, usize, Arc<egui::Galley>)>,
 ) {
     let painter = ui.painter();
 
@@ -603,7 +627,45 @@ fn paint_terminal_line(
         }
     }
 
-    // 4. Layout and paint text snapped to integer pixels.
+    // 4. Layout (or reuse cached Galley) and paint text snapped to integer pixels.
+    if !raw_ansi_mode && line.spans.is_empty() {
+        return;
+    }
+
+    let sig = (line.plain.len(), line.spans.len());
+    let galley = if cacheable {
+        if let Some((plen, slen, cached)) = galley_cache.get(&abs_line_id) {
+            if (*plen, *slen) == sig {
+                Arc::clone(cached)
+            } else {
+                let g = build_line_galley(ui, line, palette, mono_font, bold_font, raw_ansi_mode);
+                galley_cache.insert(abs_line_id, (sig.0, sig.1, Arc::clone(&g)));
+                g
+            }
+        } else {
+            let g = build_line_galley(ui, line, palette, mono_font, bold_font, raw_ansi_mode);
+            galley_cache.insert(abs_line_id, (sig.0, sig.1, Arc::clone(&g)));
+            g
+        }
+    } else {
+        build_line_galley(ui, line, palette, mono_font, bold_font, raw_ansi_mode)
+    };
+    let y_offset = ((row_height - galley.size().y) * 0.5).max(0.0).round();
+    painter.galley(
+        Pos2::new(text_origin.x, row_rect.min.y + y_offset),
+        galley,
+        palette.terminal_fg(),
+    );
+}
+
+fn build_line_galley(
+    ui: &Ui,
+    line: &ScreenLine,
+    palette: &ThemePalette,
+    mono_font: &FontId,
+    bold_font: &FontId,
+    raw_ansi_mode: bool,
+) -> Arc<egui::Galley> {
     let mut job = LayoutJob::default();
     job.wrap.max_width = f32::INFINITY;
 
@@ -618,8 +680,6 @@ fn paint_terminal_line(
                 ..Default::default()
             },
         );
-    } else if line.spans.is_empty() {
-        return;
     } else {
         for span in &line.spans {
             let (fg, _) = palette.resolve_style(span.style);
@@ -647,13 +707,7 @@ fn paint_terminal_line(
         }
     }
 
-    let galley = ui.fonts_mut(|f| f.layout_job(job));
-    let y_offset = ((row_height - galley.size().y) * 0.5).max(0.0).round();
-    painter.galley(
-        Pos2::new(text_origin.x, row_rect.min.y + y_offset),
-        galley,
-        palette.terminal_fg(),
-    );
+    ui.fonts_mut(|f| f.layout_job(job))
 }
 
 fn show_search_overlay(
