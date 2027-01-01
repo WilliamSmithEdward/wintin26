@@ -699,19 +699,23 @@ fn truncate_text_to_width(
         .size()
         .x;
     let budget = (max_width - ellipsis_w).max(0.0);
-    let mut out = String::new();
-    for ch in text.chars() {
-        let mut next = out.clone();
-        next.push(ch);
-        let w = painter
-            .layout_no_wrap(next.clone(), font_id.clone(), color)
-            .size()
-            .x;
-        if w > budget {
-            break;
-        }
-        out = next;
+    let mut fit = full.cursor_from_pos(Vec2::new(budget, 0.0)).index.0;
+    while fit > 0
+        && full
+            .pos_from_cursor(egui::text::CCursor::new(fit))
+            .min
+            .x
+            > budget
+    {
+        fit -= 1;
     }
+    let byte_end = text
+        .char_indices()
+        .nth(fit)
+        .map(|(i, _)| i)
+        .unwrap_or(text.len());
+    let mut out = String::with_capacity(byte_end + ellipsis.len());
+    out.push_str(&text[..byte_end]);
     out.push_str(ellipsis);
     (out, true)
 }
