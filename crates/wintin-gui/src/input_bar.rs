@@ -247,10 +247,15 @@ pub fn show_input_bar(
         .map(|s| s.name.as_str());
     let input_id = Id::unique((id_salt, "wintin_command_input"));
 
-    // Check WinTin VK_* macros (F1-F12, PgUp/PgDn, and physical Numpad keys) when no modal is open.
-    if !modal_open {
+    let is_focused = ui.memory(|m| m.has_focus(input_id));
+    let can_handle_macros = !modal_open && (is_focused || !ui.ctx().egui_wants_keyboard_input());
+
+    // Check WinTin VK_* macros (F1-F12, PgUp/PgDn, and physical Numpad keys) only when
+    // this input bar owns focus (or no other text input in this viewport wants keyboard input).
+    if can_handle_macros {
         let mut macro_hit: Option<&'static str> = None;
         let mut consumed_numpad: Option<(Key, &'static str)> = None;
+        let mut consumed_key: Option<Key> = None;
         let mut pg_up = false;
         let mut pg_dn = false;
 
@@ -319,22 +324,33 @@ pub fn show_input_bar(
                     if let Some(vk) = key_to_wintin_vk(key) {
                         if has_alias(vk) {
                             macro_hit = Some(vk);
+                            consumed_key = Some(key);
+                            return;
                         } else if key == Key::PageUp {
                             pg_up = true;
+                            consumed_key = Some(key);
+                            return;
                         } else if key == Key::PageDown {
                             pg_dn = true;
+                            consumed_key = Some(key);
+                            return;
                         }
                     }
                 }
             }
         });
 
-        // Strip consumed Numpad key + text events so pressing Numpad 8 doesn't also type "8".
+        // Strip consumed Numpad/function keys so pressing Numpad 8 doesn't also type "8"
+        // and split panes never double-fire a single macro keypress.
         if let Some((key, txt)) = consumed_numpad {
             ui.input_mut(|i| {
                 i.consume_key(Modifiers::NONE, key);
                 i.events
                     .retain(|ev| !matches!(ev, egui::Event::Text(t) if t == txt));
+            });
+        } else if let Some(key) = consumed_key {
+            ui.input_mut(|i| {
+                i.consume_key(Modifiers::NONE, key);
             });
         }
 

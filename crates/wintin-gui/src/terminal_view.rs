@@ -43,6 +43,7 @@ pub struct TerminalViewState {
     pub last_seen_lines: usize,
     pub last_seen_version: u64,
     pub last_seen_purged: u64,
+    pub last_top_row: usize,
     pub scroll_to_line: Option<usize>,
 
     pub selection_anchor: Option<CellPos>,
@@ -71,6 +72,7 @@ impl Default for TerminalViewState {
             last_seen_lines: 0,
             last_seen_version: 0,
             last_seen_purged: 0,
+            last_top_row: 0,
             scroll_to_line: None,
             selection_anchor: None,
             selection_head: None,
@@ -154,18 +156,18 @@ impl TerminalViewState {
 
     pub fn page_scroll(&mut self, up: bool, visible_rows: usize, total_rows: usize) {
         let step = visible_rows.saturating_sub(2).max(1);
+        let anchor = if self.follow_tail {
+            total_rows.saturating_sub(visible_rows)
+        } else {
+            self.scroll_to_line.unwrap_or(self.last_top_row)
+        };
         if up {
             self.follow_tail = false;
-            let current = self
-                .scroll_to_line
-                .unwrap_or_else(|| total_rows.saturating_sub(1));
-            self.scroll_to_line = Some(current.saturating_sub(step));
+            self.scroll_to_line = Some(anchor.saturating_sub(step));
         } else {
-            let current = self
-                .scroll_to_line
-                .unwrap_or_else(|| total_rows.saturating_sub(1));
-            let next = (current + step).min(total_rows.saturating_sub(1));
-            if next + 1 >= total_rows {
+            let max_top = total_rows.saturating_sub(visible_rows);
+            let next = (anchor + step).min(max_top);
+            if next >= max_top {
                 self.jump_to_bottom();
             } else {
                 self.scroll_to_line = Some(next);
@@ -174,6 +176,7 @@ impl TerminalViewState {
     }
 
     fn sync_buffer_changes(&mut self, buf: &ScreenBuffer) {
+        let prev_total = self.last_seen_purged + self.last_seen_lines as u64;
         if buf.purged_lines() != self.last_seen_purged {
             let delta = buf.purged_lines().saturating_sub(self.last_seen_purged) as usize;
             if let Some(a) = &mut self.selection_anchor {
@@ -187,10 +190,11 @@ impl TerminalViewState {
 
         if buf.version() != self.last_seen_version {
             let new_len = buf.len();
-            if self.last_seen_version != 0 && !self.follow_tail && new_len > self.last_seen_lines {
+            let new_total = buf.purged_lines() + new_len as u64;
+            if self.last_seen_version != 0 && !self.follow_tail && new_total > prev_total {
                 self.unread_while_scrolled = self
                     .unread_while_scrolled
-                    .saturating_add(new_len - self.last_seen_lines);
+                    .saturating_add((new_total - prev_total) as usize);
             }
             self.last_seen_lines = new_len;
             self.last_seen_version = buf.version();
@@ -313,7 +317,9 @@ pub fn show_terminal_viewport(
             return;
         }
 
-        let first_row = ((viewport.min.y - top_pad).max(0.0) / row_height).floor() as usize;
+        let first_row =
+            (((viewport.min.y - top_pad).max(0.0) / row_height).floor() as usize).min(total_rows);
+        state.last_top_row = first_row;
         let last_row =
             (((viewport.max.y - top_pad).max(0.0) / row_height).ceil() as usize).min(total_rows);
 
