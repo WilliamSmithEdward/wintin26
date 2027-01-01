@@ -11,8 +11,8 @@ A faithful, memory-safe Rust port of **WinTin 95 v1.80** (originally created by 
 
 ## Workspace Structure
 
-- `crates/wintin-core`: Pure, zero-unsafe Rust implementation of the WinTin / TinTin++ MUD engine, parser, scripting runtime, Telnet IAC codec, ANSI SGR state machine, bounded scrollback buffer, MSP sound parser, BPP Smart Client parser, and `#winmap` recorder.
-- `crates/wintin-gui`: Modern 2026 desktop client (`wintin26`) staying faithful to WinTin in spirit with a single matte-charcoal UI, high-DPI GPU text rendering, a collapsible Profiles sidebar (`Ctrl+B`) and unified `Global -> MUD -> Character` Profiles modal (`Ctrl+K`), recursive 5-way drag-compass tab splitting/stacking, tear-off and drag-to-dock native OS session windows, virtualized bottom-anchored scrollback with multi-line selection and live search, Windows UIA automation support ([AgentUse.md](AgentUse.md)), and automated headless GUI and latency verification.
+- `crates/wintin-core`: Pure, zero-unsafe Rust implementation of the WinTin / TinTin++ MUD engine, parser, scripting runtime, Telnet IAC codec, ANSI SGR state machine, bounded scrollback buffer, linear-time (ReDoS-safe) Thompson NFA regex/delta search engine, MSP sound parser, BPP Smart Client parser, and `#winmap` recorder.
+- `crates/wintin-gui`: Modern 2026 desktop client (`wintin26`) staying faithful to WinTin in spirit with a single matte-charcoal UI, high-DPI GPU text rendering, a collapsible Profiles sidebar (`Ctrl+B`) and unified `Global -> MUD -> Character` Profiles modal (`Ctrl+K`) with per-character `<mud>_<character>.tin` script auto-save and conflict detection, tab reordering, recursive 5-way drag-compass splitting/stacking, tear-off and drag-to-dock native OS session windows matching active tab geometry, virtualized bottom-anchored scrollback with multi-line selection and live search, Windows UIA automation support with incremental delta reads and regex search ([AgentUse.md](AgentUse.md)), and automated headless GUI and latency verification.
 
 ## Security Hardening vs. Legacy WinTin 95
 
@@ -63,4 +63,6 @@ cargo run --release -p wintin-gui -- mymud.tin
 | `Shift+Enter` | Insert Newline (Multi-Line Batch) |
 | `Numpad 8 / 2 / 4 / 6 / + / -` | Default Global Movement (`north`, `south`, `west`, `east`, `down`, `up`) |
 | `F1` - `F12`, `PgUp` / `PgDn` | Trigger `VK_*` Aliases (or Page Scroll when unbound) |
-| Drag Tab / Popout Window | Stack (`Center`), 4-way Split (`Left`/`Right`/`Top`/`Bottom`), Tear Off, or Drag Back to Dock |
+| Drag Tab / Popout Window | Reorder Tabs, Stack (`Center`), 4-way Split (`Left`/`Right`/`Top`/`Bottom`), Tear Off, or Drag Back to Dock (`Esc` cancels) |
+| Middle-Click Tab | Close / Disconnect Tab |
+| Right-Click Popout Surface | Copy, Select All, Find, Clear Output, or `Make same size as main window` |

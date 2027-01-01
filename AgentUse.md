@@ -72,11 +72,12 @@ Sent commands are echoed locally in the same frame in soft pale yellow (`RGB(242
 
 In the **Profiles** sidebar (`Ctrl+B`) and **Profiles** modal (`Ctrl+K`):
 - **Global (All MUDs)** applies to every session, defaulting to Numpad movement aliases (`VK_NUMPAD8`=`north`, `VK_NUMPAD2`=`south`, `VK_NUMPAD4`=`west`, `VK_NUMPAD6`=`east`, `VK_ADD`=`down`, `VK_SUBTRACT`=`up`).
-- **MUD Profile** holds connection info (`Name`, `Host`, `Port`) plus base `Script` and `Commands` (inherits Global) and owns its Characters.
-- **Character Profile** inherits Global and its parent MUD, adds character-specific `Script` and `Commands`, and launches the session (`Connect` / `New Window` in the modal, or `Go` / `Win` in the sidebar).
+- **MUD Profile** holds connection info (`Name`, `Host`, `Port`) plus a base `Script` (`.tin`, inherits Global) and owns its Characters.
+- **Character Profile** inherits Global and its parent MUD, auto-assigns a Windows-safe `<mud>_<character>.tin` script for new characters (with inline conflict deconfliction, never overwriting an existing character's established script on rename), and launches the session (`Connect` / `New Window` in the modal, or `Go` / `Win` in the sidebar).
+- Prompt-created, overridden, or deleted `#alias`, `#action`, `#variable`, `#highlight`, `#substitute`, `#antisubstitute`, `#gag`, and `#pathdir` definitions auto-save as a diff to that character's `.tin` file without duplicating unchanged inherited Global/MUD definitions.
 - Launching a character runs layers in order:
-  1. Global `Script` (`#read`) and `Commands`
-  2. MUD `Script` (`#read`) and `Commands` (overrides Global)
-  3. Character `Script` (`#read`) and `Commands` (overrides MUD and Global)
+  1. Global script & defaults
+  2. MUD script (overrides Global)
+  3. Character `.tin` script (overrides MUD and Global)
 
 Later `#alias`, `#action`, `#variable`, `#highlight`, and `#substitute` definitions automatically override earlier layers with the same key.
