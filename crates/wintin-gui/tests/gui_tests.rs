@@ -634,11 +634,25 @@ fn dry_and_uia_architecture_invariants() {
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
-    // 4. DockState 5-way drop & collapse invariants:
+    // 4. DockState 5-way drop, tab reordering & collapse invariants:
     let mut dock = DockState::default();
     dock.open_or_focus(TabId::Session(1));
     dock.open_or_focus(TabId::Session(2));
+    dock.open_or_focus(TabId::Session(3));
     let root_leaf = dock.focused_leaf;
+    // Reorder Session(3) to index 0: [3, 1, 2]
+    dock.move_tab_to_index(root_leaf, TabId::Session(3), root_leaf, 0);
+    assert_eq!(
+        dock.all_tabs(),
+        vec![TabId::Session(3), TabId::Session(1), TabId::Session(2)]
+    );
+    // Reorder Session(3) past Session(1): [1, 3, 2]
+    dock.move_tab_to_index(root_leaf, TabId::Session(3), root_leaf, 2);
+    assert_eq!(
+        dock.all_tabs(),
+        vec![TabId::Session(1), TabId::Session(3), TabId::Session(2)]
+    );
+    dock.remove_tab(&TabId::Session(3));
 
     // Horizontal split (Right)
     dock.drop_tab(root_leaf, TabId::Session(2), root_leaf, DropZone::Right);

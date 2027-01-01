@@ -194,6 +194,83 @@ impl DockState {
             self.open_or_focus(tab);
         }
     }
+
+    /// Reorder a tab within its current tab strip or insert it at an exact slot
+    /// in another pane's tab strip.
+    pub fn move_tab_to_index(
+        &mut self,
+        src_leaf: u64,
+        tab: TabId,
+        dst_leaf: u64,
+        insert_idx: usize,
+    ) {
+        if src_leaf == dst_leaf {
+            reorder_tab_in_leaf(&mut self.root, dst_leaf, &tab, insert_idx);
+            self.focused_leaf = dst_leaf;
+            return;
+        }
+        remove_tab_rec(&mut self.root, &tab);
+        if insert_tab_in_leaf(&mut self.root, dst_leaf, tab.clone(), insert_idx) {
+            collapse_empty(&mut self.root);
+            self.focused_leaf = dst_leaf;
+        } else {
+            collapse_empty(&mut self.root);
+            self.open_or_focus(tab);
+        }
+    }
+}
+
+fn reorder_tab_in_leaf(
+    node: &mut DockNode,
+    target_leaf: u64,
+    tab: &TabId,
+    insert_idx: usize,
+) -> bool {
+    match node {
+        DockNode::Leaf { id, tabs, active } if *id == target_leaf => {
+            if let Some(old_idx) = tabs.iter().position(|t| t == tab) {
+                let item = tabs.remove(old_idx);
+                let mut target = if old_idx < insert_idx {
+                    insert_idx.saturating_sub(1)
+                } else {
+                    insert_idx
+                };
+                if target > tabs.len() {
+                    target = tabs.len();
+                }
+                tabs.insert(target, item);
+                *active = target;
+                return true;
+            }
+            false
+        }
+        DockNode::Leaf { .. } => false,
+        DockNode::Split { first, second, .. } => {
+            reorder_tab_in_leaf(first, target_leaf, tab, insert_idx)
+                || reorder_tab_in_leaf(second, target_leaf, tab, insert_idx)
+        }
+    }
+}
+
+fn insert_tab_in_leaf(
+    node: &mut DockNode,
+    target_leaf: u64,
+    tab: TabId,
+    insert_idx: usize,
+) -> bool {
+    match node {
+        DockNode::Leaf { id, tabs, active } if *id == target_leaf => {
+            let idx = insert_idx.min(tabs.len());
+            tabs.insert(idx, tab);
+            *active = idx;
+            true
+        }
+        DockNode::Leaf { .. } => false,
+        DockNode::Split { first, second, .. } => {
+            insert_tab_in_leaf(first, target_leaf, tab.clone(), insert_idx)
+                || insert_tab_in_leaf(second, target_leaf, tab, insert_idx)
+        }
+    }
 }
 
 fn collect_tabs(node: &DockNode, out: &mut Vec<TabId>) {

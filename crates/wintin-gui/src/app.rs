@@ -696,6 +696,7 @@ impl WinTinApp {
                         },
                     );
                     let mut pending_drop: Option<(u64, TabId, u64, DropZone)> = None;
+                    let mut pending_reorder: Option<(u64, TabId, u64, usize)> = None;
                     let mut pending_close: Option<TabId> = None;
                     let mut pending_detach: Option<u64> = None;
 
@@ -707,12 +708,16 @@ impl WinTinApp {
                         area.min,
                         detached_local_pos,
                         &mut pending_drop,
+                        &mut pending_reorder,
                         &mut pending_close,
                         &mut pending_detach,
                     );
                     self.dock.root = dock_root;
 
-                    if let Some((src, tab, dst, zone)) = pending_drop {
+                    if let Some((src, tab, dst, idx)) = pending_reorder {
+                        self.dock.move_tab_to_index(src, tab, dst, idx);
+                        self.dock.dragging_tab = None;
+                    } else if let Some((src, tab, dst, zone)) = pending_drop {
                         self.dock.drop_tab(src, tab, dst, zone);
                         self.dock.dragging_tab = None;
                     } else if !self.is_primary_button_held(&ctx) {
@@ -844,6 +849,7 @@ impl WinTinApp {
         workspace_origin: Pos2,
         detached_local_pos: Option<(u64, Pos2)>,
         pending_drop: &mut Option<(u64, TabId, u64, DropZone)>,
+        pending_reorder: &mut Option<(u64, TabId, u64, usize)>,
         pending_close: &mut Option<TabId>,
         pending_detach: &mut Option<u64>,
     ) {
@@ -878,6 +884,7 @@ impl WinTinApp {
                             workspace_origin,
                             detached_local_pos,
                             pending_drop,
+                            pending_reorder,
                             pending_close,
                             pending_detach,
                         );
@@ -890,6 +897,7 @@ impl WinTinApp {
                             workspace_origin,
                             detached_local_pos,
                             pending_drop,
+                            pending_reorder,
                             pending_close,
                             pending_detach,
                         );
@@ -915,6 +923,7 @@ impl WinTinApp {
                             workspace_origin,
                             detached_local_pos,
                             pending_drop,
+                            pending_reorder,
                             pending_close,
                             pending_detach,
                         );
@@ -927,6 +936,7 @@ impl WinTinApp {
                             workspace_origin,
                             detached_local_pos,
                             pending_drop,
+                            pending_reorder,
                             pending_close,
                             pending_detach,
                         );
@@ -946,6 +956,7 @@ impl WinTinApp {
                     && (rect.min.y - workspace_origin.y).abs() < 2.0;
 
                 let (header_rect, body_rect) = paint_tab_bar_chrome(ui, rect, &self.palette);
+                let mut tab_rects: Vec<Rect> = Vec::with_capacity(tabs.len());
 
                 ui.scope_builder(
                     egui::UiBuilder::new().max_rect(header_rect.shrink2(Vec2::new(8.0, 5.0))),
@@ -973,6 +984,7 @@ impl WinTinApp {
                                     is_dragging,
                                     &self.palette,
                                 );
+                                tab_rects.push(pill.response.rect);
                                 if pill.clicked {
                                     *active = t_idx;
                                     self.dock.focused_leaf = leaf_id;
@@ -1010,13 +1022,38 @@ impl WinTinApp {
                     });
                 }
 
-                // 5-way Drag Compass overlay when dragging a tab inside the main window,
-                // or full-edge drop preview when dragging a popped-out OS window back over this pane.
+                // Tab-bar reorder indicator when dragging a tab over this pane's header,
+                // 5-way Drag Compass overlay when dragging over the pane body, or
+                // full-edge drop preview when dragging a popped-out OS window back over this pane.
                 if let Some((src_leaf, drag_tab)) = self.dock.dragging_tab.clone() {
                     let (outside, _) = self.is_cursor_outside_main(ctx);
                     if !outside {
                         if let Some(pointer) = self.live_main_cursor_pos(ctx) {
-                            if body_rect.contains(pointer) {
+                            if header_rect.contains(pointer) && !tab_rects.is_empty() {
+                                let insert_idx = tab_rects
+                                    .iter()
+                                    .filter(|r| pointer.x > r.center().x)
+                                    .count();
+                                let bar_x = if insert_idx == 0 {
+                                    tab_rects[0].min.x - 3.0
+                                } else if insert_idx >= tab_rects.len() {
+                                    tab_rects[tab_rects.len() - 1].max.x + 3.0
+                                } else {
+                                    (tab_rects[insert_idx - 1].max.x + tab_rects[insert_idx].min.x)
+                                        * 0.5
+                                };
+                                ui.painter().line_segment(
+                                    [
+                                        Pos2::new(bar_x.round(), header_rect.min.y + 5.0),
+                                        Pos2::new(bar_x.round(), header_rect.max.y - 5.0),
+                                    ],
+                                    Stroke::new(2.0, self.palette.accent()),
+                                );
+                                if !self.is_primary_button_held(ctx) {
+                                    *pending_reorder =
+                                        Some((src_leaf, drag_tab, leaf_id, insert_idx));
+                                }
+                            } else if body_rect.contains(pointer) {
                                 let hovered_zone = paint_five_way_compass(
                                     ui,
                                     body_rect,
