@@ -441,10 +441,26 @@ pub fn show_input_bar(
             state.reset_history_nav();
             state.reset_tab_cycle();
         }
-    } else if !modal_open && !ui.ctx().egui_wants_keyboard_input() && !state.text.is_empty() {
-        // UIA automation path: `ValuePattern.SetValue("cmd")` without focusing, followed by Enter.
-        if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
+    } else if !modal_open && !ui.ctx().egui_wants_keyboard_input() {
+        let (enter, up, down) = ui.input_mut(|i| {
+            let enter = !state.text.is_empty() && i.consume_key(Modifiers::NONE, Key::Enter);
+            let up = !password_mode && i.consume_key(Modifiers::NONE, Key::ArrowUp);
+            let down = !password_mode && i.consume_key(Modifiers::NONE, Key::ArrowDown);
+            (enter, up, down)
+        });
+        if enter {
+            // UIA automation path: `ValuePattern.SetValue("cmd")` without focusing, followed by Enter.
             submit_now = true;
+        } else if up {
+            state.reset_tab_cycle();
+            state.navigate_history(engine, ses_idx, true);
+            move_cursor_end = true;
+            state.request_focus = true;
+        } else if down {
+            state.reset_tab_cycle();
+            state.navigate_history(engine, ses_idx, false);
+            move_cursor_end = true;
+            state.request_focus = true;
         }
     }
 

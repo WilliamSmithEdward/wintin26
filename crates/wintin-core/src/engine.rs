@@ -434,7 +434,11 @@ impl WinTinEngine {
 
         if !password_mode {
             if let Some(idx) = target_ses {
-                if !command.is_empty() && command != self.prev_command {
+                let same_as_last = self.sessions[idx]
+                    .history
+                    .front()
+                    .is_some_and(|h| h == &command);
+                if !command.is_empty() && !same_as_last {
                     command = self.sessions[idx].expand_and_record_history(&command);
                 }
             }

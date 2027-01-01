@@ -523,6 +523,10 @@ impl WinTinApp {
                             .insert(ses_id, Vec2::new(sz.x.max(480.0), sz.y.max(320.0)));
                     }
                     self.detached_sessions.insert(ses_id);
+                    self.session_input_states
+                        .entry(ses_id)
+                        .or_default()
+                        .request_focus = true;
                     if let Some(prev) = prev_active.filter(|&i| i < self.engine.sessions.len()) {
                         self.engine.active_session = Some(prev);
                     }
@@ -553,6 +557,10 @@ impl WinTinApp {
                 .insert(ses_id, Vec2::new(sz.x.max(480.0), sz.y.max(320.0)));
         }
         self.detached_sessions.insert(ses_id);
+        self.session_input_states
+            .entry(ses_id)
+            .or_default()
+            .request_focus = true;
         self.dock.remove_tab(&TabId::Session(ses_id));
         if self.engine.active_session().is_some_and(|s| s.id == ses_id) {
             if let Some((idx, _)) = self
