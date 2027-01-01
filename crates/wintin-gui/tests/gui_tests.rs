@@ -438,6 +438,101 @@ fn gui_uia_automation_submission_profile_inheritance_and_session_isolation() {
         post_clear_delta.contains("fresh line after clear"),
         "post_clear_delta={post_clear_delta}"
     );
+
+    // 4. Coalescing rapid back-to-back single-line `SetValue` events in the same UI tick
+    // must submit all queued commands in arrival order without dropping or leaking text.
+    let input_id = egui::Id::unique((salt.as_str(), "wintin_command_input"));
+    {
+        let evs = &mut harness.input_mut().events;
+        for cmd in ["#var {coalesce_a} {1}\n", "#var {coalesce_b} {2}\r\n", "#panel {Shamus tells the group 'heal me'}\n"] {
+            evs.push(egui::Event::AccessKitActionRequest(
+                egui::accesskit::ActionRequest {
+                    action: egui::accesskit::Action::SetValue,
+                    target_tree: egui::accesskit::TreeId::ROOT,
+                    target_node: input_id.accesskit_id(),
+                    data: Some(egui::accesskit::ActionData::Value(cmd.into())),
+                },
+            ));
+        }
+    }
+    harness.run_steps(2);
+    {
+        let idx = harness.state().engine.find_session_index("payne").unwrap();
+        let ses = &harness.state().engine.sessions[idx];
+        assert!(
+            ses.myvars.search_exact("coalesce_a").is_some(),
+            "first coalesced SetValue command must execute"
+        );
+        assert!(
+            ses.myvars.search_exact("coalesce_b").is_some(),
+            "second coalesced SetValue command must execute in the same tick"
+        );
+    }
+
+    // 5. Sticky `Panel output (<name>)` UIA node + `panel_seq` in `Session status (<name>)`
+    // must survive heavy combat/speedwalk scrollback and clear on `#panel {clear}`.
+    let panel_out = harness
+        .get_by_label("Panel output (payne)")
+        .value()
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        panel_out.contains("Shamus tells the group 'heal me'"),
+        "panel_out={panel_out}"
+    );
+    let status_panel = harness
+        .get_by_label("Session status (payne)")
+        .value()
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        status_panel.contains("panel_seq=1;"),
+        "status_panel={status_panel}"
+    );
+
+    // Flood 400 lines of normal output; sticky panel entry must still be intact.
+    for n in 1..=400 {
+        harness
+            .state_mut()
+            .engine
+            .feed_mud_text("payne", &format!("combat spam line {n}\r\n"));
+    }
+    harness.run_steps(2);
+    let panel_after_flood = harness
+        .get_by_label("Panel output (payne)")
+        .value()
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        panel_after_flood.contains("Shamus tells the group 'heal me'"),
+        "sticky panel line must survive scrollback flood: {panel_after_flood}"
+    );
+
+    // `#panel {clear}` empties the sticky panel ring buffer and bumps `panel_seq`.
+    harness
+        .state_mut()
+        .engine
+        .submit_input_for_session(Some("payne"), "#panel {clear}");
+    harness.state_mut().process_engine_events();
+    harness.run_steps(2);
+    let panel_cleared = harness
+        .get_by_label("Panel output (payne)")
+        .value()
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        panel_cleared.is_empty(),
+        "panel should be empty after #panel {{clear}}, got: {panel_cleared}"
+    );
+    let status_cleared = harness
+        .get_by_label("Session status (payne)")
+        .value()
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        status_cleared.contains("panel_seq=2;"),
+        "status_cleared={status_cleared}"
+    );
 }
 
 #[test]

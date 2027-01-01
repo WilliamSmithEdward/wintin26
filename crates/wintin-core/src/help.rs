@@ -113,7 +113,7 @@ const BUILTIN_HELP_TOPICS: &[(&str, &str)] = &[
     ),
     (
         "PANEL",
-        "#panel {<1|2>} {<text>}\nSet text displayed in custom status bar panel 1 or 2.",
+        "#panel {<text>} | #panel {log} {<text>} | #panel {clear} | #panel {<1|2>} {<text>}\nAppend high-priority text to the session's sticky Panel output UIA ring buffer (or set panel 1/2).",
     ),
     ("PATH", "#path\nDisplay the recorded movement path."),
     (

@@ -3144,20 +3144,68 @@ impl WinTinEngine {
     fn cmd_panel(&mut self, arg: &str, ses_idx: Option<usize>) {
         let (left, rest) = self.get_braced_arg(arg, false);
         let (right, _) = self.get_braced_arg(rest, true);
-        let ind: i32 = left.trim().parse().unwrap_or(0);
-        if !(1..=2).contains(&ind) {
-            self.tintin_puts("#PANEL NUMBER MUST BE 1 OR 2", ses_idx);
+        let left_trim = left.trim();
+
+        // `#panel {clear}` clears this session's sticky panel ring buffer.
+        if left_trim.eq_ignore_ascii_case("clear") && right.trim().is_empty() {
+            if let Some(i) = ses_idx {
+                if let Some(ses) = self.sessions.get_mut(i) {
+                    ses.clear_panel_log();
+                }
+            }
             return;
         }
-        let formatted = self.prepare_actionalias(&right, ses_idx);
-        if ses_idx == self.active_session || ses_idx.is_none() {
-            let slot = (ind - 1) as usize;
-            self.panels[slot] = formatted.clone();
-            self.events.push(EngineEvent::PanelText {
-                index: slot,
-                text: formatted,
-            });
+
+        // `#panel {log} {<text>}` or `#panel {push} {<text>}` appends directly to the sticky panel ring buffer.
+        if (left_trim.eq_ignore_ascii_case("log") || left_trim.eq_ignore_ascii_case("push"))
+            && !right.trim().is_empty()
+        {
+            let formatted = self.prepare_actionalias(&right, ses_idx);
+            if let Some(i) = ses_idx {
+                if let Some(ses) = self.sessions.get_mut(i) {
+                    ses.push_panel_log(&formatted);
+                }
+            }
+            return;
         }
+
+        // `#panel {1|2} {<text>}` updates legacy status bar panel 1/2 AND pushes non-empty text
+        // to the session's sticky panel ring buffer.
+        let ind: i32 = left_trim.parse().unwrap_or(0);
+        if (1..=2).contains(&ind) {
+            let formatted = self.prepare_actionalias(&right, ses_idx);
+            if let Some(i) = ses_idx {
+                if let Some(ses) = self.sessions.get_mut(i) {
+                    ses.push_panel_log(&formatted);
+                }
+            }
+            if ses_idx == self.active_session || ses_idx.is_none() {
+                let slot = (ind - 1) as usize;
+                self.panels[slot] = formatted.clone();
+                self.events.push(EngineEvent::PanelText {
+                    index: slot,
+                    text: formatted,
+                });
+            }
+            return;
+        }
+
+        // 1-arg shorthand `#panel {<text>}` appends directly to the sticky panel ring buffer
+        // (e.g. `#action {%0 tells the group '%1'} {#panel {%0: %1}}`).
+        if !left_trim.is_empty() && right.trim().is_empty() {
+            let formatted = self.prepare_actionalias(&left, ses_idx);
+            if let Some(i) = ses_idx {
+                if let Some(ses) = self.sessions.get_mut(i) {
+                    ses.push_panel_log(&formatted);
+                }
+            }
+            return;
+        }
+
+        self.tintin_puts(
+            "#PANEL USAGE: #panel {<text>} | #panel {log} {<text>} | #panel {clear} | #panel {<1|2>} {<text>}",
+            ses_idx,
+        );
     }
 
     fn cmd_update(&mut self, ses_idx: Option<usize>) {

@@ -55,6 +55,7 @@ struct UiaSessionCache {
     tick_sec: Option<u64>,
     panel0: String,
     panel1: String,
+    panel_log_seq: u64,
     aliases_len: usize,
     actions_len: usize,
     vars_len: usize,
@@ -64,9 +65,11 @@ struct UiaSessionCache {
     status_label: String,
     output_label: String,
     tail_lines_label: String,
+    panel_output_label: String,
     query_val: String,
     status_val: String,
     transcript: String,
+    panel_transcript: String,
 }
 
 impl Default for UiaSessionCache {
@@ -81,6 +84,7 @@ impl Default for UiaSessionCache {
             tick_sec: None,
             panel0: String::new(),
             panel1: String::new(),
+            panel_log_seq: 0,
             aliases_len: 0,
             actions_len: 0,
             vars_len: 0,
@@ -90,9 +94,11 @@ impl Default for UiaSessionCache {
             status_label: String::new(),
             output_label: String::new(),
             tail_lines_label: String::new(),
+            panel_output_label: String::new(),
             query_val,
             status_val: String::new(),
             transcript: String::new(),
+            panel_transcript: String::new(),
         }
     }
 }
@@ -2000,19 +2006,21 @@ fn expose_session_uia_nodes(
     let status_id = Id::unique((salt, "uia_session_status"));
     let output_id = Id::unique((salt, "uia_terminal_output"));
     let tail_lines_id = Id::unique((salt, "uia_tail_lines"));
+    let panel_output_id = Id::unique((salt, "uia_panel_output"));
 
     let _ = ui.interact(rect, status_id, Sense::hover());
     let _ = ui.interact(rect, output_id, Sense::hover());
     let _ = ui.interact(Rect::from_min_size(rect.min, Vec2::ZERO), tail_lines_id, Sense::hover());
+    let _ = ui.interact(Rect::from_min_size(rect.min, Vec2::ZERO), panel_output_id, Sense::hover());
 
     // Allow UIA callers (Cubit) to configure tail lines, incremental `since=<seq>`
     // delta reads, or selective `find=` / `regex=` searches (all lines by default or
     // `last=<X>`) via `ValuePattern.SetValue` on `Output tail lines (<name>)`.
+    // Drain all queued SetValue requests for this node and apply the latest one.
     let target_tail_node = tail_lines_id.accesskit_id();
     let mut new_query: Option<UiaOutputQuery> = None;
     ui.input_mut(|i| {
-        let mut remove_idx = None;
-        for (idx, ev) in i.events.iter().enumerate() {
+        i.events.retain(|ev| {
             if let egui::Event::AccessKitActionRequest(req) = ev {
                 if req.target_node == target_tail_node
                     && matches!(
@@ -2022,16 +2030,15 @@ fn expose_session_uia_nodes(
                     )
                 {
                     if let Some(egui::accesskit::ActionData::Value(val)) = &req.data {
-                        new_query = UiaOutputQuery::parse(val);
-                        remove_idx = Some(idx);
-                        break;
+                        if let Some(parsed) = UiaOutputQuery::parse(val) {
+                            new_query = Some(parsed);
+                        }
+                        return false;
                     }
                 }
             }
-        }
-        if let Some(idx) = remove_idx {
-            i.events.remove(idx);
-        }
+            true
+        });
     });
 
     if let Some(q) = new_query {
@@ -2047,6 +2054,7 @@ fn expose_session_uia_nodes(
         cache.status_label = format!("Session status ({})", ses.name);
         cache.output_label = format!("Terminal output ({})", ses.name);
         cache.tail_lines_label = format!("Output tail lines ({})", ses.name);
+        cache.panel_output_label = format!("Panel output ({})", ses.name);
     }
 
     let buf_ver = ses.buffer.version();
@@ -2056,7 +2064,17 @@ fn expose_session_uia_nodes(
     let aliases_len = ses.aliases.len();
     let actions_len = ses.actions.len();
     let vars_len = ses.myvars.len();
+    let panel_log_seq = ses.panel_log_seq;
     let query_changed = cache.cached_query.as_ref() != Some(&cache.query);
+
+    if cache.panel_log_seq != panel_log_seq {
+        cache.panel_transcript = ses
+            .panel_log
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
 
     if cache.buffer_version != buf_ver
         || query_changed
@@ -2066,6 +2084,7 @@ fn expose_session_uia_nodes(
         || cache.tick_sec != tick_sec
         || cache.panel0 != engine.panels[0]
         || cache.panel1 != engine.panels[1]
+        || cache.panel_log_seq != panel_log_seq
         || cache.aliases_len != aliases_len
         || cache.actions_len != actions_len
         || cache.vars_len != vars_len
@@ -2080,7 +2099,7 @@ fn expose_session_uia_nodes(
             .map(|l| l.plain.as_str())
             .unwrap_or("");
         cache.status_val = format!(
-            "session={}; host={}:{}; connected={}; password_mode={}; ver={}; seq={}; mode={}; lines={}; unread={}; tick={}; aliases={}; actions={}; vars={}; panel1={}; panel2={}; prompt={}",
+            "session={}; host={}:{}; connected={}; password_mode={}; ver={}; seq={}; panel_seq={}; mode={}; lines={}; unread={}; tick={}; aliases={}; actions={}; vars={}; panel1={}; panel2={}; prompt={}",
             ses.name,
             ses.host,
             ses.port,
@@ -2088,6 +2107,7 @@ fn expose_session_uia_nodes(
             pw,
             buf_ver,
             seq,
+            panel_log_seq,
             cache.query.status_tag(),
             ses.buffer.len(),
             ses.unread_lines,
@@ -2112,6 +2132,7 @@ fn expose_session_uia_nodes(
         cache.tick_sec = tick_sec;
         cache.panel0 = engine.panels[0].clone();
         cache.panel1 = engine.panels[1].clone();
+        cache.panel_log_seq = panel_log_seq;
         cache.aliases_len = aliases_len;
         cache.actions_len = actions_len;
         cache.vars_len = vars_len;
@@ -2132,6 +2153,11 @@ fn expose_session_uia_nodes(
         node.set_label(cache.tail_lines_label.as_str());
         node.set_value(cache.query_val.as_str());
         node.add_action(egui::accesskit::Action::SetValue);
+    });
+    ui.ctx().accesskit_node_builder(panel_output_id, |node| {
+        node.set_label(cache.panel_output_label.as_str());
+        node.set_value(cache.panel_transcript.as_str());
+        node.set_read_only();
     });
 }
 

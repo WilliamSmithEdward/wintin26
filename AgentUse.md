@@ -19,15 +19,16 @@ Dragging a detached OS window back over the main window darkens the dragged wind
 
 ## Accessible UIA Nodes (Per Session Window)
 
-Every live session viewport (both in docked split panes and in detached OS windows) exposes five deterministic UIA elements:
+Every live session viewport (both in docked split panes and in detached OS windows) exposes six deterministic UIA elements:
 
 | UIA Name (`Label`) | Role / Type | Purpose |
 |---|---|---|
-| `Command input (<session_name>)` | Text input | Send commands to `<session_name>` |
+| `Command input (<session_name>)` | Text input | Send commands to `<session_name>` (coalesces rapid same-tick `SetValue` calls in order) |
 | `Send` | Button (invisible UIA target) | Submit current command input (UIA `InvokePattern`) |
-| `Session status (<session_name>)` | Read-only value | Machine-readable state summary |
-| `Terminal output (<session_name>)` | Read-only value | ANSI-stripped plain-text output matching the active query (default: last `300` lines) |
+| `Session status (<session_name>)` | Read-only value | Machine-readable state summary (fires `UIA_ValueValuePropertyId` on change) |
+| `Terminal output (<session_name>)` | Read-only value | ANSI-stripped plain-text output matching the active query (default: last `300` lines; fires `UIA_ValueValuePropertyId` on change) |
 | `Output tail lines (<session_name>)` | Text input (invisible UIA target) | Query control (`300`, `since=<seq>`, `find=...`, `regex=...`) via `SetValue` without focusing |
+| `Panel output (<session_name>)` | Read-only value | Sticky 50-line high-priority comms/alert ring buffer populated via `#panel` (never scrolled out by combat/speedwalk; fires `UIA_ValueValuePropertyId` on change) |
 
 When no session tab is open (Welcome view), the bottom input bar exposes `Command input` and `Send`.
 
@@ -36,7 +37,7 @@ When no session tab is open (Welcome view), the bottom input bar exposes `Comman
 Semicolon-separated key-value pairs exposed as the node's UIA `Value`:
 
 ```text
-session=<name>; host=<host>:<port>; connected=<bool>; password_mode=<bool>; ver=<u64>; seq=<u64>; mode=<mode>; lines=<total_lines>; unread=<count>; tick=<secs|off>; aliases=<n>; actions=<n>; vars=<n>; panel1=<text>; panel2=<text>; prompt=<latest_nonempty_line>
+session=<name>; host=<host>:<port>; connected=<bool>; password_mode=<bool>; ver=<u64>; seq=<u64>; panel_seq=<u64>; mode=<mode>; lines=<total_lines>; unread=<count>; tick=<secs|off>; aliases=<n>; actions=<n>; vars=<n>; panel1=<text>; panel2=<text>; prompt=<latest_nonempty_line>
 ```
 
 ### Fast Delta Reads & Selective Search (`Output tail lines (<session_name>)`)
@@ -49,18 +50,19 @@ Call `ValuePattern.SetValue` on `Output tail lines (<session_name>)` (no focus n
 - **Regex search (all lines by default, linear-time / ReDoS-safe)**: `"regex=^\\d+H \\d+V|tells you"` or `"regex=You receive \\d+ experience; last=1000; limit=50; ctx=1"`.
   - Search results are prefixed with their monotonic sequence number `[<seq>] <line>` in chronological order (`last=all` or omitted searches the entire scrollback buffer; `case=0` case-insensitive by default; `ctx=0..10` adds surrounding context lines).
 
-Tips for lowest-latency polling:
-- Poll `Session status (<session_name>)` first (~180 bytes) and check `ver=<u64>` / `seq=<u64>`. Skip reading `Terminal output (<session_name>)` completely when `ver` is unchanged.
-- In active loops, set `since=<last_seq>` so each read transfers only newly arrived lines.
-- Check `password_mode=true` before sending commands so credentials are never logged or misrouted.
-- Use `prompt=<latest_nonempty_line>` to read HP/Mana/Movement/Exits directly without parsing the full transcript.
+Tips for lowest-latency automation:
+- **Event-driven wakeup (0% idle polling)**: Subscribe to `UIA_ValueValuePropertyId` property-change events on `Session status (<session_name>)`, `Terminal output (<session_name>)`, or `Panel output (<session_name>)`. AccessKit automatically raises `UiaRaiseAutomationPropertyChangedEvent` whenever `ver`, `seq`, `panel_seq`, or output text changes, even when the window is occluded or minimized.
+- **Fast polling fallback**: Poll `Session status (<session_name>)` first (~200 bytes) and check `ver=<u64>` / `seq=<u64>` / `panel_seq=<u64>`. Skip reading `Terminal output (<session_name>)` completely when `ver` is unchanged.
+- **Incremental deltas**: In active loops, set `since=<last_seq>` so each read transfers only newly arrived lines.
+- **Sticky high-priority comms (`Panel output (<session_name>)`)**: Route tells, alerts, or boss triggers with `#action {%0 tells the group '%1'} {#panel {%0: %1}}` (or `#panel {log} {<text>}` / `#panel {clear}`). Entries are stored in a dedicated 50-line ANSI-stripped ring buffer that can never be scrolled out by combat spam or speedwalks.
+- **Password & prompt awareness**: Check `password_mode=true` before sending commands so credentials are never logged or misrouted, and read `prompt=<latest_nonempty_line>` for HP/Mana/Movement/Exits directly without parsing the full transcript.
 
 ## Sending Commands via UIA
 
 WinTin26 supports all three UIA submission methods on `Command input (<session_name>)`:
 
 1. **Single-call submit (fastest, no focus required)**:
-   Set `ValuePattern.SetValue("get all corpse\n")` (trailing `\n` or `\r\n`). WinTin26 intercepts the newline and immediately submits the line(s) to that session without needing OS focus. Multiple newline-separated lines are submitted as a batch in order.
+   Set `ValuePattern.SetValue("get all corpse\n")` (trailing `\n` or `\r\n`). WinTin26 intercepts the newline and immediately submits the line(s) to that session without needing OS focus. Multiple newline-separated lines (`"cmd1\ncmd2\n"`) or rapid back-to-back single-line `SetValue` calls arriving in the same UI tick are coalesced and submitted together in exact arrival order.
 2. **SetValue + Invoke**:
    Set `ValuePattern.SetValue("look")`, then call `InvokePattern.Invoke()` on the `Send` button node in the same window.
 3. **SetValue + Enter**:

@@ -363,14 +363,16 @@ pub fn show_input_bar(
         }
     }
 
-    // Intercept UIA / AccessKit `SetValue` with embedded newline (`\n` / `\r`) BEFORE
-    // singleline TextEdit strips newlines into spaces, so UIA automation can submit directly.
+    // Intercept and coalesce ALL queued UIA / AccessKit `SetValue` events with embedded
+    // newlines (`\n` / `\r`) BEFORE singleline TextEdit strips newlines into spaces, so
+    // rapid back-to-back single-line `SetValue` calls arriving in the same UI tick are
+    // submitted together in exact arrival order without dropping or waiting extra frames.
     let mut uia_submitted_lines: Option<Vec<String>> = None;
     if !modal_open {
         let target_node = input_id.accesskit_id();
         ui.input_mut(|i| {
-            let mut idx_to_remove = None;
-            for (idx, ev) in i.events.iter().enumerate() {
+            let mut collected: Vec<String> = Vec::new();
+            i.events.retain(|ev| {
                 if let egui::Event::AccessKitActionRequest(req) = ev {
                     if req.target_node == target_node
                         && matches!(
@@ -381,23 +383,23 @@ pub fn show_input_bar(
                     {
                         if let Some(egui::accesskit::ActionData::Value(val)) = &req.data {
                             if val.contains('\n') || val.contains('\r') {
-                                let lines: Vec<String> = val
+                                for line in val
                                     .replace("\r\n", "\n")
                                     .replace('\r', "\n")
                                     .trim_end_matches('\n')
                                     .split('\n')
-                                    .map(|l| l.to_string())
-                                    .collect();
-                                uia_submitted_lines = Some(lines);
-                                idx_to_remove = Some(idx);
-                                break;
+                                {
+                                    collected.push(line.to_string());
+                                }
+                                return false;
                             }
                         }
                     }
                 }
-            }
-            if let Some(idx) = idx_to_remove {
-                i.events.remove(idx);
+                true
+            });
+            if !collected.is_empty() {
+                uia_submitted_lines = Some(collected);
             }
         });
     }
