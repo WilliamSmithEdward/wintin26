@@ -857,12 +857,19 @@ impl WinTinEngine {
             ses_idx = self.find_session_by_id(ses_id)?;
         }
 
-        // Substitutes & Gags (when `!togglesubs`).
-        if !self.config.togglesubs && !self.check_antisub(&plain, ses_idx) {
-            if !self.apply_subs(&mut line, ses_idx) && line.as_bytes().contains(&0x1b) {
+        // Substitutes & Gags (when `!togglesubs` and session has substitutes).
+        let mut sub_changed = false;
+        if !self.config.togglesubs
+            && !self.sessions[ses_idx].subs.is_empty()
+            && !self.check_antisub(&plain, ses_idx)
+        {
+            if self.apply_subs(&mut line, ses_idx) {
+                sub_changed = true;
+            } else if line.as_bytes().contains(&0x1b) {
                 let mut plain_copy = plain.clone();
                 if self.apply_subs(&mut plain_copy, ses_idx) {
                     line = plain_copy;
+                    sub_changed = true;
                 }
             }
         }
@@ -872,7 +879,9 @@ impl WinTinEngine {
             return None;
         }
 
-        plain = strip_ansi_cow(&line).into_owned();
+        if sub_changed {
+            plain = strip_ansi_cow(&line).into_owned();
+        }
 
         // `#winmap` room capture.
         if self.mapper.active {
@@ -3135,20 +3144,68 @@ impl WinTinEngine {
     fn cmd_panel(&mut self, arg: &str, ses_idx: Option<usize>) {
         let (left, rest) = self.get_braced_arg(arg, false);
         let (right, _) = self.get_braced_arg(rest, true);
-        let ind: i32 = left.trim().parse().unwrap_or(0);
-        if !(1..=2).contains(&ind) {
-            self.tintin_puts("#PANEL NUMBER MUST BE 1 OR 2", ses_idx);
+        let left_trim = left.trim();
+
+        // `#panel {clear}` clears this session's sticky panel ring buffer.
+        if left_trim.eq_ignore_ascii_case("clear") && right.trim().is_empty() {
+            if let Some(i) = ses_idx {
+                if let Some(ses) = self.sessions.get_mut(i) {
+                    ses.clear_panel_log();
+                }
+            }
             return;
         }
-        let formatted = self.prepare_actionalias(&right, ses_idx);
-        if ses_idx == self.active_session || ses_idx.is_none() {
-            let slot = (ind - 1) as usize;
-            self.panels[slot] = formatted.clone();
-            self.events.push(EngineEvent::PanelText {
-                index: slot,
-                text: formatted,
-            });
+
+        // `#panel {log} {<text>}` or `#panel {push} {<text>}` appends directly to the sticky panel ring buffer.
+        if (left_trim.eq_ignore_ascii_case("log") || left_trim.eq_ignore_ascii_case("push"))
+            && !right.trim().is_empty()
+        {
+            let formatted = self.prepare_actionalias(&right, ses_idx);
+            if let Some(i) = ses_idx {
+                if let Some(ses) = self.sessions.get_mut(i) {
+                    ses.push_panel_log(&formatted);
+                }
+            }
+            return;
         }
+
+        // `#panel {1|2} {<text>}` updates legacy status bar panel 1/2 AND pushes non-empty text
+        // to the session's sticky panel ring buffer.
+        let ind: i32 = left_trim.parse().unwrap_or(0);
+        if (1..=2).contains(&ind) {
+            let formatted = self.prepare_actionalias(&right, ses_idx);
+            if let Some(i) = ses_idx {
+                if let Some(ses) = self.sessions.get_mut(i) {
+                    ses.push_panel_log(&formatted);
+                }
+            }
+            if ses_idx == self.active_session || ses_idx.is_none() {
+                let slot = (ind - 1) as usize;
+                self.panels[slot] = formatted.clone();
+                self.events.push(EngineEvent::PanelText {
+                    index: slot,
+                    text: formatted,
+                });
+            }
+            return;
+        }
+
+        // 1-arg shorthand `#panel {<text>}` appends directly to the sticky panel ring buffer
+        // (e.g. `#action {%0 tells the group '%1'} {#panel {%0: %1}}`).
+        if !left_trim.is_empty() && right.trim().is_empty() {
+            let formatted = self.prepare_actionalias(&left, ses_idx);
+            if let Some(i) = ses_idx {
+                if let Some(ses) = self.sessions.get_mut(i) {
+                    ses.push_panel_log(&formatted);
+                }
+            }
+            return;
+        }
+
+        self.tintin_puts(
+            "#PANEL USAGE: #panel {<text>} | #panel {log} {<text>} | #panel {clear} | #panel {<1|2>} {<text>}",
+            ses_idx,
+        );
     }
 
     fn cmd_update(&mut self, ses_idx: Option<usize>) {
@@ -3377,7 +3434,10 @@ impl WinTinEngine {
 
     pub fn list_aliases_mut(&mut self, ses_idx: Option<usize>) -> &mut TinList {
         match ses_idx {
-            Some(i) if i < self.sessions.len() => &mut self.sessions[i].aliases,
+            Some(i) if i < self.sessions.len() => {
+                self.sessions[i].script_version = self.sessions[i].script_version.wrapping_add(1);
+                &mut self.sessions[i].aliases
+            }
             _ => &mut self.common.aliases,
         }
     }
@@ -3391,7 +3451,10 @@ impl WinTinEngine {
 
     pub fn list_actions_mut(&mut self, ses_idx: Option<usize>) -> &mut TinList {
         match ses_idx {
-            Some(i) if i < self.sessions.len() => &mut self.sessions[i].actions,
+            Some(i) if i < self.sessions.len() => {
+                self.sessions[i].script_version = self.sessions[i].script_version.wrapping_add(1);
+                &mut self.sessions[i].actions
+            }
             _ => &mut self.common.actions,
         }
     }
@@ -3405,7 +3468,10 @@ impl WinTinEngine {
 
     pub fn list_subs_mut(&mut self, ses_idx: Option<usize>) -> &mut TinList {
         match ses_idx {
-            Some(i) if i < self.sessions.len() => &mut self.sessions[i].subs,
+            Some(i) if i < self.sessions.len() => {
+                self.sessions[i].script_version = self.sessions[i].script_version.wrapping_add(1);
+                &mut self.sessions[i].subs
+            }
             _ => &mut self.common.subs,
         }
     }
@@ -3419,7 +3485,10 @@ impl WinTinEngine {
 
     pub fn list_antisubs_mut(&mut self, ses_idx: Option<usize>) -> &mut TinList {
         match ses_idx {
-            Some(i) if i < self.sessions.len() => &mut self.sessions[i].antisubs,
+            Some(i) if i < self.sessions.len() => {
+                self.sessions[i].script_version = self.sessions[i].script_version.wrapping_add(1);
+                &mut self.sessions[i].antisubs
+            }
             _ => &mut self.common.antisubs,
         }
     }
@@ -3433,7 +3502,10 @@ impl WinTinEngine {
 
     pub fn list_highs_mut(&mut self, ses_idx: Option<usize>) -> &mut TinList {
         match ses_idx {
-            Some(i) if i < self.sessions.len() => &mut self.sessions[i].highs,
+            Some(i) if i < self.sessions.len() => {
+                self.sessions[i].script_version = self.sessions[i].script_version.wrapping_add(1);
+                &mut self.sessions[i].highs
+            }
             _ => &mut self.common.highs,
         }
     }
@@ -3447,7 +3519,10 @@ impl WinTinEngine {
 
     pub fn list_vars_mut(&mut self, ses_idx: Option<usize>) -> &mut TinList {
         match ses_idx {
-            Some(i) if i < self.sessions.len() => &mut self.sessions[i].myvars,
+            Some(i) if i < self.sessions.len() => {
+                self.sessions[i].script_version = self.sessions[i].script_version.wrapping_add(1);
+                &mut self.sessions[i].myvars
+            }
             _ => &mut self.common.myvars,
         }
     }
@@ -3461,7 +3536,10 @@ impl WinTinEngine {
 
     pub fn list_pathdirs_mut(&mut self, ses_idx: Option<usize>) -> &mut TinList {
         match ses_idx {
-            Some(i) if i < self.sessions.len() => &mut self.sessions[i].pathdirs,
+            Some(i) if i < self.sessions.len() => {
+                self.sessions[i].script_version = self.sessions[i].script_version.wrapping_add(1);
+                &mut self.sessions[i].pathdirs
+            }
             _ => &mut self.common.pathdirs,
         }
     }

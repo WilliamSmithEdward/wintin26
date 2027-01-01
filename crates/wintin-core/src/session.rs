@@ -1,6 +1,7 @@
 //! Session model ported from `old-source/TINTIN.h` (`struct session`) and
 //! `old-source/SESSION.c`.
 
+use crate::ansi::strip_ansi_cow;
 use crate::bpp::BppMudState;
 use crate::config::{HISTORY_SIZE, MAX_BPP_LINES};
 use crate::list::{ListMode, TinList};
@@ -8,6 +9,10 @@ use crate::screen::ScreenBuffer;
 use crate::telnet::TelnetCodec;
 use std::collections::VecDeque;
 use std::fs::File;
+
+/// Maximum number of sticky high-priority lines retained in `Session::panel_log`
+/// (exposed on the dedicated UIA `Panel output (<name>)` node).
+pub const PANEL_LOG_CAPACITY: usize = 50;
 
 /// Common lists shared across sessions (copied into each new session and
 /// optionally written back when a session ends if `update_common` is true).
@@ -48,6 +53,8 @@ pub struct Session {
     pub ignore: bool,
     pub logfile: Option<File>,
     pub logfile_path: Option<String>,
+    /// Monotonic counter bumped whenever any persistent scripting list mutates.
+    pub script_version: u64,
 
     pub aliases: TinList,
     pub actions: TinList,
@@ -82,6 +89,11 @@ pub struct Session {
     /// Dedicated scrollback buffer for this session (supports independent multi-tab & multi-window views).
     pub buffer: ScreenBuffer,
 
+    /// Sticky high-priority comms/panel ring buffer populated via `#panel` (never scrolled out by combat/speedwalk).
+    pub panel_log: VecDeque<String>,
+    /// Monotonic counter incremented whenever `panel_log` changes.
+    pub panel_log_seq: u64,
+
     /// Unread line count when this session is not currently visible.
     pub unread_lines: usize,
 }
@@ -108,6 +120,7 @@ impl Session {
             ignore: default_ignore,
             logfile: None,
             logfile_path: None,
+            script_version: 0,
             aliases: common.aliases.copy_sorted(ListMode::Alpha),
             actions: common.actions.copy_sorted(ListMode::Priority),
             subs: common.subs.copy_sorted(ListMode::Alpha),
@@ -127,6 +140,8 @@ impl Session {
             in_bpp_packet: false,
             bpp_lines: Vec::with_capacity(MAX_BPP_LINES),
             buffer: ScreenBuffer::default(),
+            panel_log: VecDeque::with_capacity(PANEL_LOG_CAPACITY),
+            panel_log_seq: 0,
             unread_lines: 0,
         }
     }
@@ -142,6 +157,7 @@ impl Session {
         self.captures.clear();
         self.path.clear();
         self.pathdirs.clear();
+        self.script_version = self.script_version.wrapping_add(1);
     }
 
     /// Push a command to the front of session history (index 0 = most recent).
@@ -182,6 +198,29 @@ impl Session {
 
         self.insert_history(&resolved);
         resolved
+    }
+
+    /// Append a high-priority line to this session's sticky panel ring buffer
+    /// (stripping ANSI escape codes so UIA consumers receive clean plain text).
+    pub fn push_panel_log(&mut self, text: &str) {
+        let plain = strip_ansi_cow(text);
+        let trimmed = plain.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            return;
+        }
+        if self.panel_log.len() >= PANEL_LOG_CAPACITY {
+            self.panel_log.pop_front();
+        }
+        self.panel_log.push_back(trimmed.to_string());
+        self.panel_log_seq = self.panel_log_seq.wrapping_add(1);
+    }
+
+    /// Clear this session's sticky panel ring buffer.
+    pub fn clear_panel_log(&mut self) {
+        if !self.panel_log.is_empty() {
+            self.panel_log.clear();
+            self.panel_log_seq = self.panel_log_seq.wrapping_add(1);
+        }
     }
 
     /// Snapshot all persistent scripting lists (`aliases`, `actions`, `subs`, `myvars`,

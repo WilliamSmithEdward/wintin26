@@ -4,7 +4,7 @@
 
 When developing or modifying any GUI feature in WinTin26, always keep Cubit's ability to interface with WinTin26 over Windows UI Automation (AccessKit) as fast, efficient, and accurate as possible:
 
-- Preserve deterministic, session-scoped AccessKit labels on every interactive and telemetry control (`Command input (<name>)`, `Send`, `Session status (<name>)`, `Terminal output (<name>)`, `Output tail lines (<name>)`).
+- Preserve deterministic, session-scoped AccessKit labels on every interactive and telemetry control (`Command input (<name>)`, `Send`, `Session status (<name>)`, `Terminal output (<name>)`, `Output tail lines (<name>)`, `Panel output (<name>)`).
 - Keep all three UIA command submission paths working without requiring window focus: `ValuePattern.SetValue` with trailing `\n`/`\r\n`, `SetValue` + `Invoke` on `Send`, and `SetValue` + `Enter`.
 - Keep detached per-session OS windows (`WinTin26 - <name> (<host>:<port>)`) strictly isolated: input and output for a detached session must never steal focus from or mutate `active_session` in another window.
 - Expose structured plain-text state and recent output via read-only AccessKit values whenever adding new stateful UI features (avoid forcing agents to OCR screenshots).

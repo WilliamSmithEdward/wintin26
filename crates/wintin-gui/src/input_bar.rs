@@ -218,6 +218,36 @@ fn detect_physical_numpad_vk(key: Key) -> Option<(&'static str, &'static str)> {
     }
 }
 
+/// Drain queued AccessKit `SetValue` / `ReplaceSelectedText` events targeting `target_node`
+/// in arrival order. Returning `true` from `on_value` consumes the event; returning `false`
+/// leaves it in the egui input queue for downstream widgets.
+pub fn drain_accesskit_set_values(
+    ui: &mut Ui,
+    target_node: egui::accesskit::NodeId,
+    mut on_value: impl FnMut(&str) -> bool,
+) {
+    ui.input_mut(|i| {
+        i.events.retain(|ev| {
+            if let egui::Event::AccessKitActionRequest(req) = ev {
+                if req.target_node == target_node
+                    && matches!(
+                        req.action,
+                        egui::accesskit::Action::SetValue
+                            | egui::accesskit::Action::ReplaceSelectedText
+                    )
+                {
+                    if let Some(egui::accesskit::ActionData::Value(val)) = &req.data {
+                        if on_value(val) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            true
+        });
+    });
+}
+
 /// Compute the exact pixel height of the command input bar for `font_size` so
 /// the input box always has exact 8px equidistant margins on all four sides
 /// with zero bottom clipping at any font size or DPI.
@@ -247,10 +277,15 @@ pub fn show_input_bar(
         .map(|s| s.name.as_str());
     let input_id = Id::unique((id_salt, "wintin_command_input"));
 
-    // Check WinTin VK_* macros (F1-F12, PgUp/PgDn, and physical Numpad keys) when no modal is open.
-    if !modal_open {
+    let is_focused = ui.memory(|m| m.has_focus(input_id));
+    let can_handle_macros = !modal_open && (is_focused || !ui.ctx().egui_wants_keyboard_input());
+
+    // Check WinTin VK_* macros (F1-F12, PgUp/PgDn, and physical Numpad keys) only when
+    // this input bar owns focus (or no other text input in this viewport wants keyboard input).
+    if can_handle_macros {
         let mut macro_hit: Option<&'static str> = None;
         let mut consumed_numpad: Option<(Key, &'static str)> = None;
+        let mut consumed_key: Option<Key> = None;
         let mut pg_up = false;
         let mut pg_dn = false;
 
@@ -319,22 +354,33 @@ pub fn show_input_bar(
                     if let Some(vk) = key_to_wintin_vk(key) {
                         if has_alias(vk) {
                             macro_hit = Some(vk);
+                            consumed_key = Some(key);
+                            return;
                         } else if key == Key::PageUp {
                             pg_up = true;
+                            consumed_key = Some(key);
+                            return;
                         } else if key == Key::PageDown {
                             pg_dn = true;
+                            consumed_key = Some(key);
+                            return;
                         }
                     }
                 }
             }
         });
 
-        // Strip consumed Numpad key + text events so pressing Numpad 8 doesn't also type "8".
+        // Strip consumed Numpad/function keys so pressing Numpad 8 doesn't also type "8"
+        // and split panes never double-fire a single macro keypress.
         if let Some((key, txt)) = consumed_numpad {
             ui.input_mut(|i| {
                 i.consume_key(Modifiers::NONE, key);
                 i.events
                     .retain(|ev| !matches!(ev, egui::Event::Text(t) if t == txt));
+            });
+        } else if let Some(key) = consumed_key {
+            ui.input_mut(|i| {
+                i.consume_key(Modifiers::NONE, key);
             });
         }
 
@@ -347,43 +393,31 @@ pub fn show_input_bar(
         }
     }
 
-    // Intercept UIA / AccessKit `SetValue` with embedded newline (`\n` / `\r`) BEFORE
-    // singleline TextEdit strips newlines into spaces, so UIA automation can submit directly.
+    // Intercept and coalesce ALL queued UIA / AccessKit `SetValue` events with embedded
+    // newlines (`\n` / `\r`) BEFORE singleline TextEdit strips newlines into spaces, so
+    // rapid back-to-back single-line `SetValue` calls arriving in the same UI tick are
+    // submitted together in exact arrival order without dropping or waiting extra frames.
     let mut uia_submitted_lines: Option<Vec<String>> = None;
     if !modal_open {
-        let target_node = input_id.accesskit_id();
-        ui.input_mut(|i| {
-            let mut idx_to_remove = None;
-            for (idx, ev) in i.events.iter().enumerate() {
-                if let egui::Event::AccessKitActionRequest(req) = ev {
-                    if req.target_node == target_node
-                        && matches!(
-                            req.action,
-                            egui::accesskit::Action::SetValue
-                                | egui::accesskit::Action::ReplaceSelectedText
-                        )
-                    {
-                        if let Some(egui::accesskit::ActionData::Value(val)) = &req.data {
-                            if val.contains('\n') || val.contains('\r') {
-                                let lines: Vec<String> = val
-                                    .replace("\r\n", "\n")
-                                    .replace('\r', "\n")
-                                    .trim_end_matches('\n')
-                                    .split('\n')
-                                    .map(|l| l.to_string())
-                                    .collect();
-                                uia_submitted_lines = Some(lines);
-                                idx_to_remove = Some(idx);
-                                break;
-                            }
-                        }
-                    }
+        let mut collected: Vec<String> = Vec::new();
+        drain_accesskit_set_values(ui, input_id.accesskit_id(), |val| {
+            if val.contains('\n') || val.contains('\r') {
+                for line in val
+                    .replace("\r\n", "\n")
+                    .replace('\r', "\n")
+                    .trim_end_matches('\n')
+                    .split('\n')
+                {
+                    collected.push(line.to_string());
                 }
-            }
-            if let Some(idx) = idx_to_remove {
-                i.events.remove(idx);
+                true
+            } else {
+                false
             }
         });
+        if !collected.is_empty() {
+            uia_submitted_lines = Some(collected);
+        }
     }
 
     let bar_rect = ui.max_rect();
@@ -442,13 +476,33 @@ pub fn show_input_bar(
             state.reset_tab_cycle();
         }
     } else if !modal_open && !ui.ctx().egui_wants_keyboard_input() {
+        let mut pasted_text: Option<String> = None;
         let (enter, up, down) = ui.input_mut(|i| {
+            let mut idx_to_remove = None;
+            for (idx, ev) in i.events.iter().enumerate() {
+                if let egui::Event::Paste(txt) = ev {
+                    pasted_text = Some(txt.clone());
+                    idx_to_remove = Some(idx);
+                    break;
+                }
+            }
+            if let Some(idx) = idx_to_remove {
+                i.events.remove(idx);
+            }
             let enter = !state.text.is_empty() && i.consume_key(Modifiers::NONE, Key::Enter);
             let up = !password_mode && i.consume_key(Modifiers::NONE, Key::ArrowUp);
             let down = !password_mode && i.consume_key(Modifiers::NONE, Key::ArrowDown);
             (enter, up, down)
         });
-        if enter {
+        if let Some(txt) = pasted_text {
+            let cleaned = txt.replace("\r\n", "\n").replace('\r', "\n");
+            let trimmed = cleaned.trim_end_matches('\n');
+            if !trimmed.is_empty() {
+                state.text.push_str(trimmed);
+                move_cursor_end = true;
+                state.request_focus = true;
+            }
+        } else if enter {
             // UIA automation path: `ValuePattern.SetValue("cmd")` without focusing, followed by Enter.
             submit_now = true;
         } else if up {

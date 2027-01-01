@@ -11,7 +11,9 @@ use crate::dock::{
     DockState, DropZone, SplitDir, TabId,
 };
 use crate::fonts::configure_fonts;
-use crate::input_bar::{input_bar_height, show_input_bar, InputBarAction, InputBarState};
+use crate::input_bar::{
+    drain_accesskit_set_values, input_bar_height, show_input_bar, InputBarAction, InputBarState,
+};
 use crate::sidebar::{
     show_profiles_modal, show_sidebar, ProfileSelection, SidebarAction, SidebarState,
 };
@@ -43,6 +45,7 @@ struct SessionScriptBinding {
     path: PathBuf,
     inherited_baseline: CommonLists,
     last_saved_diff: String,
+    last_checked_version: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -54,6 +57,7 @@ struct UiaSessionCache {
     tick_sec: Option<u64>,
     panel0: String,
     panel1: String,
+    panel_log_seq: u64,
     aliases_len: usize,
     actions_len: usize,
     vars_len: usize,
@@ -63,9 +67,11 @@ struct UiaSessionCache {
     status_label: String,
     output_label: String,
     tail_lines_label: String,
+    panel_output_label: String,
     query_val: String,
     status_val: String,
     transcript: String,
+    panel_transcript: String,
 }
 
 impl Default for UiaSessionCache {
@@ -80,6 +86,7 @@ impl Default for UiaSessionCache {
             tick_sec: None,
             panel0: String::new(),
             panel1: String::new(),
+            panel_log_seq: 0,
             aliases_len: 0,
             actions_len: 0,
             vars_len: 0,
@@ -89,9 +96,11 @@ impl Default for UiaSessionCache {
             status_label: String::new(),
             output_label: String::new(),
             tail_lines_label: String::new(),
+            panel_output_label: String::new(),
             query_val,
             status_val: String::new(),
             transcript: String::new(),
+            panel_transcript: String::new(),
         }
     }
 }
@@ -136,7 +145,8 @@ pub struct WinTinApp {
     net_tx: Sender<NetMessage>,
     net_rx: Receiver<NetMessage>,
     egui_ctx: Option<Context>,
-    detached_vp_ids: Arc<Mutex<Vec<ViewportId>>>,
+    detached_vp_ids: Arc<Mutex<HashMap<String, ViewportId>>>,
+    last_dock_sync_key: (Vec<(u64, bool)>, u16),
 }
 
 impl WinTinApp {
@@ -225,7 +235,8 @@ impl WinTinApp {
             net_tx,
             net_rx,
             egui_ctx,
-            detached_vp_ids: Arc::new(Mutex::new(Vec::new())),
+            detached_vp_ids: Arc::new(Mutex::new(HashMap::new())),
+            last_dock_sync_key: (Vec::new(), 0),
         }
     }
 
@@ -252,6 +263,22 @@ impl WinTinApp {
 
     /// Ensure dock tabs stay synchronized with live sessions and open child windows.
     pub fn sync_dock_tabs(&mut self) {
+        let mut child_mask = 0u16;
+        for w in self.engine.windows.iter().filter(|w| w.open && w.id >= 1 && w.id <= 9) {
+            child_mask |= 1u16 << w.id;
+        }
+        let unchanged = self.last_dock_sync_key.1 == child_mask
+            && self.last_dock_sync_key.0.len() == self.engine.sessions.len()
+            && self
+                .last_dock_sync_key
+                .0
+                .iter()
+                .zip(self.engine.sessions.iter())
+                .all(|(&(id, det), s)| id == s.id && det == self.detached_sessions.contains(&s.id));
+        if unchanged {
+            return;
+        }
+
         let live_ids: BTreeSet<u64> = self.engine.sessions.iter().map(|s| s.id).collect();
         self.detached_sessions.retain(|id| live_ids.contains(id));
         self.session_terminal_states
@@ -270,10 +297,20 @@ impl WinTinApp {
             .retain(|id, _| live_ids.contains(id));
         if let Ok(mut vps) = self.detached_vp_ids.lock() {
             vps.clear();
-            for &id in &self.detached_sessions {
-                vps.push(ViewportId::from_hash_of(("wintin_detached_session", id)));
+            for s in &self.engine.sessions {
+                if self.detached_sessions.contains(&s.id) {
+                    vps.insert(s.name.clone(), detached_viewport_id(s.id));
+                }
             }
         }
+        self.last_dock_sync_key = (
+            self.engine
+                .sessions
+                .iter()
+                .map(|s| (s.id, self.detached_sessions.contains(&s.id)))
+                .collect(),
+            child_mask,
+        );
 
         // Remove dock tabs for closed or detached sessions, and closed child windows.
         for tab in self.dock.all_tabs() {
@@ -401,12 +438,13 @@ impl WinTinApp {
                     port,
                 } => {
                     let detached_vps = self.detached_vp_ids.clone();
+                    let wake_session = session_name.clone();
                     let wake: Option<Box<dyn Fn() + Send + 'static>> =
                         self.egui_ctx.clone().map(|ctx| {
                             Box::new(move || {
                                 ctx.request_repaint();
                                 if let Ok(vps) = detached_vps.lock() {
-                                    for &vp in vps.iter() {
+                                    if let Some(&vp) = vps.get(&wake_session) {
                                         ctx.request_repaint_of(vp);
                                     }
                                 }
@@ -554,15 +592,19 @@ impl WinTinApp {
 
                 // 4. Bind character script for automatic saving on prompt script edits.
                 if let Some(path) = spec.character_script {
-                    let last_saved_diff = self
+                    let (last_saved_diff, last_checked_version) = self
                         .engine
                         .find_session_by_id(ses_id)
                         .map(|idx| {
-                            let cur = self.engine.sessions[idx].snapshot_lists();
-                            format_session_diff_file(
-                                self.engine.config.tintin_char,
-                                &cur,
-                                &inherited_baseline,
+                            let ses = &self.engine.sessions[idx];
+                            let cur = ses.snapshot_lists();
+                            (
+                                format_session_diff_file(
+                                    self.engine.config.tintin_char,
+                                    &cur,
+                                    &inherited_baseline,
+                                ),
+                                ses.script_version,
                             )
                         })
                         .unwrap_or_default();
@@ -572,6 +614,7 @@ impl WinTinApp {
                             path,
                             inherited_baseline,
                             last_saved_diff,
+                            last_checked_version,
                         },
                     );
                 }
@@ -1462,7 +1505,7 @@ impl WinTinApp {
                 .cloned()
                 .unwrap_or_else(|| ses_name.clone());
             let title = format!("WinTin26 - {disp_title} ({ses_host}:{ses_port})");
-            let vp_id = ViewportId::from_hash_of(("wintin_detached_session", ses_id));
+            let vp_id = detached_viewport_id(ses_id);
 
             let inner_size = self
                 .detached_sizes
@@ -1495,6 +1538,17 @@ impl WinTinApp {
                         .entry(ses_id)
                         .or_default()
                         .open_search();
+                }
+                if !vp_ctx.egui_wants_keyboard_input()
+                    && vp_ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::A))
+                {
+                    if let Some(idx) = self.engine.find_session_by_id(ses_id) {
+                        let buf = &self.engine.sessions[idx].buffer;
+                        self.session_terminal_states
+                            .entry(ses_id)
+                            .or_default()
+                            .select_all(buf);
+                    }
                 }
 
                 // Track dragging this popped-out OS window by its native titlebar back over
@@ -1616,6 +1670,11 @@ impl WinTinApp {
         let Some(binding) = self.session_scripts.get_mut(&ses_id) else {
             return;
         };
+        let cur_version = self.engine.sessions[ses_idx].script_version;
+        if cur_version == binding.last_checked_version {
+            return;
+        }
+        binding.last_checked_version = cur_version;
         let current = self.engine.sessions[ses_idx].snapshot_lists();
         let new_diff = format_session_diff_file(
             self.engine.config.tintin_char,
@@ -1758,16 +1817,16 @@ impl WinTinApp {
     }
 
     fn auto_fit_wrap_width(&mut self, ui: &mut Ui, ses_idx: usize) {
-        if !self.settings.auto_wrap_viewport {
-            return;
-        }
         let mono = egui::FontId::monospace(self.settings.font_size);
         let cw = ui.fonts_mut(|f| f.glyph_width(&mono, 'W').max(7.0));
         let cols = (((ui.available_width() - 28.0) / cw).floor() as usize).clamp(40, 240);
         if let Some(ses) = self.engine.sessions.get_mut(ses_idx) {
             ses.telnet.terminal_cols = cols as u16;
         }
-        if self.engine.active_session == Some(ses_idx) && self.engine.config.wrap_length != cols {
+        if self.settings.auto_wrap_viewport
+            && self.engine.active_session == Some(ses_idx)
+            && self.engine.config.wrap_length != cols
+        {
             self.engine.config.set_wrap_length(cols);
         }
     }
@@ -1978,38 +2037,23 @@ fn expose_session_uia_nodes(
     let status_id = Id::unique((salt, "uia_session_status"));
     let output_id = Id::unique((salt, "uia_terminal_output"));
     let tail_lines_id = Id::unique((salt, "uia_tail_lines"));
+    let panel_output_id = Id::unique((salt, "uia_panel_output"));
 
     let _ = ui.interact(rect, status_id, Sense::hover());
     let _ = ui.interact(rect, output_id, Sense::hover());
     let _ = ui.interact(Rect::from_min_size(rect.min, Vec2::ZERO), tail_lines_id, Sense::hover());
+    let _ = ui.interact(Rect::from_min_size(rect.min, Vec2::ZERO), panel_output_id, Sense::hover());
 
     // Allow UIA callers (Cubit) to configure tail lines, incremental `since=<seq>`
     // delta reads, or selective `find=` / `regex=` searches (all lines by default or
     // `last=<X>`) via `ValuePattern.SetValue` on `Output tail lines (<name>)`.
-    let target_tail_node = tail_lines_id.accesskit_id();
+    // Drain all queued SetValue requests for this node and apply the latest one.
     let mut new_query: Option<UiaOutputQuery> = None;
-    ui.input_mut(|i| {
-        let mut remove_idx = None;
-        for (idx, ev) in i.events.iter().enumerate() {
-            if let egui::Event::AccessKitActionRequest(req) = ev {
-                if req.target_node == target_tail_node
-                    && matches!(
-                        req.action,
-                        egui::accesskit::Action::SetValue
-                            | egui::accesskit::Action::ReplaceSelectedText
-                    )
-                {
-                    if let Some(egui::accesskit::ActionData::Value(val)) = &req.data {
-                        new_query = UiaOutputQuery::parse(val);
-                        remove_idx = Some(idx);
-                        break;
-                    }
-                }
-            }
+    drain_accesskit_set_values(ui, tail_lines_id.accesskit_id(), |val| {
+        if let Some(parsed) = UiaOutputQuery::parse(val) {
+            new_query = Some(parsed);
         }
-        if let Some(idx) = remove_idx {
-            i.events.remove(idx);
-        }
+        true
     });
 
     if let Some(q) = new_query {
@@ -2025,6 +2069,7 @@ fn expose_session_uia_nodes(
         cache.status_label = format!("Session status ({})", ses.name);
         cache.output_label = format!("Terminal output ({})", ses.name);
         cache.tail_lines_label = format!("Output tail lines ({})", ses.name);
+        cache.panel_output_label = format!("Panel output ({})", ses.name);
     }
 
     let buf_ver = ses.buffer.version();
@@ -2034,7 +2079,17 @@ fn expose_session_uia_nodes(
     let aliases_len = ses.aliases.len();
     let actions_len = ses.actions.len();
     let vars_len = ses.myvars.len();
+    let panel_log_seq = ses.panel_log_seq;
     let query_changed = cache.cached_query.as_ref() != Some(&cache.query);
+
+    if cache.panel_log_seq != panel_log_seq {
+        cache.panel_transcript = ses
+            .panel_log
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
 
     if cache.buffer_version != buf_ver
         || query_changed
@@ -2044,6 +2099,7 @@ fn expose_session_uia_nodes(
         || cache.tick_sec != tick_sec
         || cache.panel0 != engine.panels[0]
         || cache.panel1 != engine.panels[1]
+        || cache.panel_log_seq != panel_log_seq
         || cache.aliases_len != aliases_len
         || cache.actions_len != actions_len
         || cache.vars_len != vars_len
@@ -2058,7 +2114,7 @@ fn expose_session_uia_nodes(
             .map(|l| l.plain.as_str())
             .unwrap_or("");
         cache.status_val = format!(
-            "session={}; host={}:{}; connected={}; password_mode={}; ver={}; seq={}; mode={}; lines={}; unread={}; tick={}; aliases={}; actions={}; vars={}; panel1={}; panel2={}; prompt={}",
+            "session={}; host={}:{}; connected={}; password_mode={}; ver={}; seq={}; panel_seq={}; mode={}; lines={}; unread={}; tick={}; aliases={}; actions={}; vars={}; panel1={}; panel2={}; prompt={}",
             ses.name,
             ses.host,
             ses.port,
@@ -2066,6 +2122,7 @@ fn expose_session_uia_nodes(
             pw,
             buf_ver,
             seq,
+            panel_log_seq,
             cache.query.status_tag(),
             ses.buffer.len(),
             ses.unread_lines,
@@ -2090,6 +2147,7 @@ fn expose_session_uia_nodes(
         cache.tick_sec = tick_sec;
         cache.panel0 = engine.panels[0].clone();
         cache.panel1 = engine.panels[1].clone();
+        cache.panel_log_seq = panel_log_seq;
         cache.aliases_len = aliases_len;
         cache.actions_len = actions_len;
         cache.vars_len = vars_len;
@@ -2111,6 +2169,15 @@ fn expose_session_uia_nodes(
         node.set_value(cache.query_val.as_str());
         node.add_action(egui::accesskit::Action::SetValue);
     });
+    ui.ctx().accesskit_node_builder(panel_output_id, |node| {
+        node.set_label(cache.panel_output_label.as_str());
+        node.set_value(cache.panel_transcript.as_str());
+        node.set_read_only();
+    });
+}
+
+fn detached_viewport_id(ses_id: u64) -> ViewportId {
+    ViewportId::from_hash_of(("wintin_detached_session", ses_id))
 }
 
 fn expose_console_uia_node(ui: &mut Ui, buf: &ScreenBuffer, salt: &str) {
@@ -2131,7 +2198,7 @@ fn apply_settings_to_engine(settings: &AppSettings, engine: &mut WinTinEngine) {
             engine.config.set_wrap_length(settings.wrap_length.max(120));
         }
     } else {
-        engine.config.set_wrap_length(settings.wrap_length);
+        engine.config.set_wrap_length(settings.wrap_length.max(1000));
     }
     engine.config.msp_active = settings.msp_active;
     engine.config.msp_require_newline = settings.msp_require_newline;

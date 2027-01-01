@@ -116,33 +116,38 @@ impl ColorState {
         }
 
         // WinTin highlights emit `\x1b[;31m` (leading semicolon) — skip empty leading fields.
-        let mut codes: Vec<u16> = Vec::with_capacity(8);
+        // Stack-allocated buffer avoids heap allocation on every ANSI SGR code.
+        let mut codes = [0u16; 16];
+        let mut count = 0usize;
         for part in inner.split(';') {
             if part.is_empty() {
                 continue;
             }
             if let Ok(v) = part.parse::<u16>() {
-                codes.push(v);
+                if count < codes.len() {
+                    codes[count] = v;
+                    count += 1;
+                }
             }
         }
 
-        if codes.is_empty() {
+        if count == 0 {
             self.reset();
             return (SgrOutcome::Applied(1), consumed);
         }
 
-        if codes.len() == 1 && codes[0] == 99 {
+        if count == 1 && codes[0] == 99 {
             return (SgrOutcome::RevertPrevious, consumed);
         }
 
         let mut idx = 0usize;
-        while idx < codes.len() {
+        while idx < count {
             match codes[idx] {
-                38 if idx + 2 < codes.len() && codes[idx + 1] == 5 => {
+                38 if idx + 2 < count && codes[idx + 1] == 5 => {
                     self.fg = AnsiColor::Indexed(codes[idx + 2] as u8);
                     idx += 3;
                 }
-                38 if idx + 4 < codes.len() && codes[idx + 1] == 2 => {
+                38 if idx + 4 < count && codes[idx + 1] == 2 => {
                     self.fg = AnsiColor::Rgb(
                         codes[idx + 2] as u8,
                         codes[idx + 3] as u8,
@@ -150,11 +155,11 @@ impl ColorState {
                     );
                     idx += 5;
                 }
-                48 if idx + 2 < codes.len() && codes[idx + 1] == 5 => {
+                48 if idx + 2 < count && codes[idx + 1] == 5 => {
                     self.bg = AnsiColor::Indexed(codes[idx + 2] as u8);
                     idx += 3;
                 }
-                48 if idx + 4 < codes.len() && codes[idx + 1] == 2 => {
+                48 if idx + 4 < count && codes[idx + 1] == 2 => {
                     self.bg = AnsiColor::Rgb(
                         codes[idx + 2] as u8,
                         codes[idx + 3] as u8,
@@ -169,7 +174,7 @@ impl ColorState {
             }
         }
 
-        (SgrOutcome::Applied(codes.len()), consumed)
+        (SgrOutcome::Applied(count), consumed)
     }
 
     /// Format this state back into an ANSI escape sequence (fixes the original

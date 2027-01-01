@@ -146,7 +146,7 @@ impl MudProfile {
     }
 }
 
-pub const CURRENT_SETTINGS_VERSION: u32 = 2;
+pub const CURRENT_SETTINGS_VERSION: u32 = 3;
 
 /// Shared file picker for WinTin script files (`.tin`, `.txt`, `.rc`, `.src`).
 pub fn pick_script_file() -> Option<PathBuf> {
@@ -201,8 +201,8 @@ impl Default for AppSettings {
             font_size: 15.0,
             line_height_mult: 1.24,
             ui_scale: 1.0,
-            wrap_length: 120,
-            auto_wrap_viewport: true,
+            wrap_length: 1000,
+            auto_wrap_viewport: false,
             max_scrollback_lines: 200_000,
             show_sidebar: true,
             raw_ansi_mode: false,
@@ -305,12 +305,10 @@ impl AppSettings {
             return Self::default();
         };
         let mut settings: Self = serde_json::from_str(&content).unwrap_or_default();
-        // Migrate pre-v2 configs that persisted the legacy 80-column hard wrap default.
+        // Migrate pre-v3 configs to unwrapped default with visual `...` overflow truncation.
         if settings.settings_version < CURRENT_SETTINGS_VERSION {
-            if !settings.auto_wrap_viewport && settings.wrap_length == 80 {
-                settings.auto_wrap_viewport = true;
-                settings.wrap_length = 120;
-            }
+            settings.auto_wrap_viewport = false;
+            settings.wrap_length = 1000;
             settings.settings_version = CURRENT_SETTINGS_VERSION;
         }
         settings

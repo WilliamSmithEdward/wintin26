@@ -78,6 +78,37 @@ enum NfaState {
     Consume(CharMatcher, usize),
 }
 
+/// Reusable NFA simulation buffers so searching 200,000+ scrollback lines
+/// performs zero per-line or per-transition heap allocations.
+struct NfaScratch {
+    cur: Vec<usize>,
+    next: Vec<usize>,
+    visited: Vec<u32>,
+    stack: Vec<usize>,
+    epoch: u32,
+}
+
+impl NfaScratch {
+    fn new(num_states: usize) -> Self {
+        Self {
+            cur: Vec::with_capacity(num_states),
+            next: Vec::with_capacity(num_states),
+            visited: vec![0u32; num_states],
+            stack: Vec::with_capacity(num_states),
+            epoch: 1,
+        }
+    }
+
+    #[inline]
+    fn bump_epoch(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.visited.fill(0);
+            self.epoch = 1;
+        }
+    }
+}
+
 /// Linear-time, ReDoS-proof Thompson NFA regex matcher.
 #[derive(Debug, Clone)]
 pub struct MiniRegex {
@@ -114,48 +145,47 @@ impl MiniRegex {
 
     /// Return true if `text` matches anywhere (honoring `^` and `$` anchors).
     pub fn is_match(&self, text: &str) -> bool {
-        let chars: Vec<char> = text.chars().collect();
-        let n = self.states.len();
-        let mut cur = Vec::with_capacity(n);
-        let mut next = Vec::with_capacity(n);
-        let mut visited = vec![0u32; n];
-        let mut epoch = 1u32;
+        let mut scratch = NfaScratch::new(self.states.len());
+        self.is_match_with_scratch(text, &mut scratch)
+    }
 
-        // Unanchored search: seed `self.start` at every character position (linear-time NFA).
-        for pos in 0..=chars.len() {
-            let at_start = pos == 0;
-            let at_end = pos == chars.len();
-            self.add_state(self.start, at_start, at_end, &mut cur, &mut visited, epoch);
+    fn is_match_with_scratch(&self, text: &str, scratch: &mut NfaScratch) -> bool {
+        scratch.cur.clear();
+        scratch.bump_epoch();
+        let mut iter = text.chars().peekable();
+        let mut at_start = true;
 
-            for &st in &cur {
-                if matches!(self.states[st], NfaState::Match) {
-                    return true;
-                }
+        loop {
+            let at_end = iter.peek().is_none();
+            self.add_state(self.start, at_start, at_end, scratch, false);
+            if scratch
+                .cur
+                .iter()
+                .any(|&st| matches!(self.states[st], NfaState::Match))
+            {
+                return true;
             }
-
-            if pos == chars.len() {
+            let Some(ch) = iter.next() else {
                 break;
-            }
-
-            let ch = chars[pos];
-            let next_at_end = pos + 1 == chars.len();
-            next.clear();
-            epoch = epoch.wrapping_add(1);
-            if epoch == 0 {
-                visited.fill(0);
-                epoch = 1;
-            }
-            for &st in &cur {
+            };
+            at_start = false;
+            let next_at_end = iter.peek().is_none();
+            scratch.next.clear();
+            scratch.bump_epoch();
+            for i in 0..scratch.cur.len() {
+                let st = scratch.cur[i];
                 if let NfaState::Consume(ref m, target) = self.states[st] {
                     if m.matches(ch, self.case_insensitive) {
-                        self.add_state(target, false, next_at_end, &mut next, &mut visited, epoch);
+                        self.add_state(target, false, next_at_end, scratch, true);
                     }
                 }
             }
-            std::mem::swap(&mut cur, &mut next);
+            std::mem::swap(&mut scratch.cur, &mut scratch.next);
         }
 
-        cur.iter()
+        scratch
+            .cur
+            .iter()
             .any(|&st| matches!(self.states[st], NfaState::Match))
     }
 
@@ -164,33 +194,38 @@ impl MiniRegex {
         id: usize,
         at_start: bool,
         at_end: bool,
-        list: &mut Vec<usize>,
-        visited: &mut [u32],
-        epoch: u32,
+        scratch: &mut NfaScratch,
+        to_next: bool,
     ) {
-        let mut stack = vec![id];
-        while let Some(st) = stack.pop() {
-            if visited[st] == epoch {
+        scratch.stack.clear();
+        scratch.stack.push(id);
+        let epoch = scratch.epoch;
+        while let Some(st) = scratch.stack.pop() {
+            if scratch.visited[st] == epoch {
                 continue;
             }
-            visited[st] = epoch;
+            scratch.visited[st] = epoch;
             match self.states[st] {
                 NfaState::Split(a, b) => {
-                    stack.push(b);
-                    stack.push(a);
+                    scratch.stack.push(b);
+                    scratch.stack.push(a);
                 }
                 NfaState::StartAnchor(next) => {
                     if at_start {
-                        stack.push(next);
+                        scratch.stack.push(next);
                     }
                 }
                 NfaState::EndAnchor(next) => {
                     if at_end {
-                        stack.push(next);
+                        scratch.stack.push(next);
                     }
                 }
                 NfaState::Match | NfaState::Consume(_, _) => {
-                    list.push(st);
+                    if to_next {
+                        scratch.next.push(st);
+                    } else {
+                        scratch.cur.push(st);
+                    }
                 }
             }
         }
@@ -786,22 +821,22 @@ impl UiaOutputQuery {
                 } else {
                     None
                 };
-                let needle_lower = if !*is_regex && !*case_sensitive {
-                    pattern.to_ascii_lowercase()
-                } else {
-                    String::new()
-                };
+                let mut nfa_scratch = compiled_regex
+                    .as_ref()
+                    .map(|re| NfaScratch::new(re.states.len()));
 
                 // Collect matching indices (keeping the most recent `limit` matches).
                 let mut matched_indices: Vec<usize> = Vec::new();
                 for (offset, line) in slice.iter().skip(start_idx).enumerate() {
                     let idx = start_idx + offset;
-                    let hit = if let Some(ref re) = compiled_regex {
-                        re.is_match(&line.plain)
+                    let hit = if let (Some(re), Some(sc)) =
+                        (compiled_regex.as_ref(), nfa_scratch.as_mut())
+                    {
+                        re.is_match_with_scratch(&line.plain, sc)
                     } else if *case_sensitive {
                         line.plain.contains(pattern.as_str())
                     } else {
-                        line.plain.to_ascii_lowercase().contains(&needle_lower)
+                        contains_ascii_case_insensitive(&line.plain, pattern.as_str())
                     };
                     if hit {
                         matched_indices.push(idx);
@@ -848,6 +883,18 @@ impl UiaOutputQuery {
             }
         }
     }
+}
+
+fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
+    let n = needle.as_bytes();
+    let h = haystack.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    if n.len() > h.len() {
+        return false;
+    }
+    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
 }
 
 fn join_plain_lines(

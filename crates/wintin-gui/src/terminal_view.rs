@@ -43,6 +43,7 @@ pub struct TerminalViewState {
     pub last_seen_lines: usize,
     pub last_seen_version: u64,
     pub last_seen_purged: u64,
+    pub last_top_row: usize,
     pub scroll_to_line: Option<usize>,
 
     pub selection_anchor: Option<CellPos>,
@@ -59,7 +60,7 @@ pub struct TerminalViewState {
     pub focus_search_next: bool,
 
     // Per-line shaped Galley cache for O(1) steady-state frame rendering.
-    galley_cache_key: (u32, bool, [u8; 3]),
+    galley_cache_key: (u32, bool, [u8; 3], usize),
     galley_cache: HashMap<u64, (usize, usize, Arc<egui::Galley>)>,
 }
 
@@ -71,6 +72,7 @@ impl Default for TerminalViewState {
             last_seen_lines: 0,
             last_seen_version: 0,
             last_seen_purged: 0,
+            last_top_row: 0,
             scroll_to_line: None,
             selection_anchor: None,
             selection_head: None,
@@ -82,7 +84,7 @@ impl Default for TerminalViewState {
             search_current: 0,
             search_dirty: false,
             focus_search_next: false,
-            galley_cache_key: (0, false, [0, 0, 0]),
+            galley_cache_key: (0, false, [0, 0, 0], 0),
             galley_cache: HashMap::new(),
         }
     }
@@ -154,18 +156,18 @@ impl TerminalViewState {
 
     pub fn page_scroll(&mut self, up: bool, visible_rows: usize, total_rows: usize) {
         let step = visible_rows.saturating_sub(2).max(1);
+        let anchor = if self.follow_tail {
+            total_rows.saturating_sub(visible_rows)
+        } else {
+            self.scroll_to_line.unwrap_or(self.last_top_row)
+        };
         if up {
             self.follow_tail = false;
-            let current = self
-                .scroll_to_line
-                .unwrap_or_else(|| total_rows.saturating_sub(1));
-            self.scroll_to_line = Some(current.saturating_sub(step));
+            self.scroll_to_line = Some(anchor.saturating_sub(step));
         } else {
-            let current = self
-                .scroll_to_line
-                .unwrap_or_else(|| total_rows.saturating_sub(1));
-            let next = (current + step).min(total_rows.saturating_sub(1));
-            if next + 1 >= total_rows {
+            let max_top = total_rows.saturating_sub(visible_rows);
+            let next = (anchor + step).min(max_top);
+            if next >= max_top {
                 self.jump_to_bottom();
             } else {
                 self.scroll_to_line = Some(next);
@@ -174,23 +176,43 @@ impl TerminalViewState {
     }
 
     fn sync_buffer_changes(&mut self, buf: &ScreenBuffer) {
+        let prev_total = self.last_seen_purged + self.last_seen_lines as u64;
         if buf.purged_lines() != self.last_seen_purged {
             let delta = buf.purged_lines().saturating_sub(self.last_seen_purged) as usize;
-            if let Some(a) = &mut self.selection_anchor {
-                a.line = a.line.saturating_sub(delta);
-            }
-            if let Some(h) = &mut self.selection_head {
-                h.line = h.line.saturating_sub(delta);
+            self.last_top_row = self.last_top_row.saturating_sub(delta);
+            match (&mut self.selection_anchor, &mut self.selection_head) {
+                (Some(a), Some(h)) if a.line < delta && h.line < delta => {
+                    self.clear_selection();
+                }
+                (anchor, head) => {
+                    if let Some(a) = anchor {
+                        if a.line < delta {
+                            a.line = 0;
+                            a.col = 0;
+                        } else {
+                            a.line -= delta;
+                        }
+                    }
+                    if let Some(h) = head {
+                        if h.line < delta {
+                            h.line = 0;
+                            h.col = 0;
+                        } else {
+                            h.line -= delta;
+                        }
+                    }
+                }
             }
             self.last_seen_purged = buf.purged_lines();
         }
 
         if buf.version() != self.last_seen_version {
             let new_len = buf.len();
-            if self.last_seen_version != 0 && !self.follow_tail && new_len > self.last_seen_lines {
+            let new_total = buf.purged_lines() + new_len as u64;
+            if self.last_seen_version != 0 && !self.follow_tail && new_total > prev_total {
                 self.unread_while_scrolled = self
                     .unread_while_scrolled
-                    .saturating_add(new_len - self.last_seen_lines);
+                    .saturating_add((new_total - prev_total) as usize);
             }
             self.last_seen_lines = new_len;
             self.last_seen_version = buf.version();
@@ -227,12 +249,6 @@ pub fn show_terminal_viewport(
     let mut actions = Vec::new();
     state.sync_buffer_changes(buffer);
 
-    let cache_key = (font_size.to_bits(), raw_ansi_mode, palette.terminal_fg);
-    if state.galley_cache_key != cache_key {
-        state.galley_cache.clear();
-        state.galley_cache_key = cache_key;
-    }
-
     let mono_font = FontId::monospace(font_size);
     let bold_font = FontId::new(font_size, FontFamily::Name(MONO_BOLD_FAMILY.into()));
     let (char_width, base_height) = ui.fonts_mut(|f| {
@@ -253,6 +269,18 @@ pub fn show_terminal_viewport(
     let padding_x = 12.0f32;
     let padding_y = 8.0f32;
     let bottom_pad = 4.0f32;
+    let max_cols = (((outer_rect.width() - padding_x * 2.0) / char_width).floor() as usize).max(8);
+
+    let cache_key = (
+        font_size.to_bits(),
+        raw_ansi_mode,
+        palette.terminal_fg,
+        max_cols,
+    );
+    if state.galley_cache_key != cache_key {
+        state.galley_cache.clear();
+        state.galley_cache_key = cache_key;
+    }
 
     // Solid terminal background across the entire viewport.
     ui.painter()
@@ -307,7 +335,9 @@ pub fn show_terminal_viewport(
             return;
         }
 
-        let first_row = ((viewport.min.y - top_pad).max(0.0) / row_height).floor() as usize;
+        let first_row =
+            (((viewport.min.y - top_pad).max(0.0) / row_height).floor() as usize).min(total_rows);
+        state.last_top_row = first_row;
         let last_row =
             (((viewport.max.y - top_pad).max(0.0) / row_height).ceil() as usize).min(total_rows);
 
@@ -341,11 +371,13 @@ pub fn show_terminal_viewport(
                 Pos2::new(canvas_rect.min.x, row_y),
                 Vec2::new(avail_w, row_height),
             );
-            let response = ui.interact(
-                rect,
-                ui.scope_id().with((id_salt, "row", row_idx)),
-                Sense::click_and_drag(),
-            );
+            let response = ui
+                .interact(
+                    rect,
+                    ui.scope_id().with((id_salt, "row", row_idx)),
+                    Sense::click_and_drag(),
+                )
+                .on_hover_cursor(CursorIcon::Text);
 
             let line = &buffer.lines()[row_idx];
             let text_origin = Pos2::new((rect.min.x + padding_x).round(), rect.min.y);
@@ -404,6 +436,7 @@ pub fn show_terminal_viewport(
                 &bold_font,
                 char_width,
                 row_height,
+                max_cols,
                 raw_ansi_mode,
                 selection_range,
                 row_matches,
@@ -450,6 +483,35 @@ pub fn show_terminal_viewport(
                 }
             });
         }
+
+        // Smooth, continuous drag-selection tracking across rows and viewport edges
+        // (never stalls when dragging fast or past the top/bottom/left/right edges).
+        if state.dragging {
+            if ui.input(|i| i.pointer.primary_down()) {
+                if let Some(pointer) = ui.input(|i| i.pointer.latest_pos()) {
+                    if total_rows > 0 {
+                        let rel_y = pointer.y - (canvas_rect.min.y + top_pad);
+                        let raw_row = (rel_y / row_height).floor() as isize;
+                        let clamped_row = raw_row
+                            .clamp(first_row as isize, (last_row.saturating_sub(1)) as isize)
+                            as usize;
+                        let text_x = (canvas_rect.min.x + padding_x).round();
+                        let line_len = buffer.lines()[clamped_row].plain.chars().count();
+                        let col = if pointer.x <= text_x {
+                            0
+                        } else {
+                            (((pointer.x - text_x) / char_width).round() as usize).min(line_len)
+                        };
+                        state.selection_head = Some(CellPos {
+                            line: clamped_row,
+                            col,
+                        });
+                    }
+                }
+            } else {
+                state.dragging = false;
+            }
+        }
     });
 
     // Update follow_tail only from explicit user scroll gestures.
@@ -465,6 +527,29 @@ pub fn show_terminal_viewport(
     {
         // User actively dragged the scrollbar thumb upward.
         state.follow_tail = false;
+    }
+
+    // Copy active terminal selection on Ctrl+C / Event::Copy in both main tabs
+    // and detached OS windows, without stealing Ctrl+C from a focused TextEdit
+    // (such as Command input or the Ctrl+F search box).
+    if state.has_selection() && !state.search_open && !ui.ctx().egui_wants_keyboard_input() {
+        let copy_pressed = ui.input_mut(|i| {
+            let mut had_copy = false;
+            i.events.retain(|ev| {
+                if matches!(ev, egui::Event::Copy) {
+                    had_copy = true;
+                    false
+                } else {
+                    true
+                }
+            });
+            had_copy || i.consume_key(Modifiers::COMMAND, Key::C)
+        });
+        if copy_pressed {
+            if let Some(txt) = state.selected_text(buffer) {
+                actions.push(TerminalAction::CopyText(txt));
+            }
+        }
     }
 
     if hovered_url.is_some() {
@@ -516,6 +601,9 @@ fn handle_row_pointer(
     }
 
     if response.triple_clicked() {
+        if let Some(fid) = ui.memory(|m| m.focused()) {
+            ui.memory_mut(|m| m.surrender_focus(fid));
+        }
         state.selection_anchor = Some(CellPos {
             line: row_idx,
             col: 0,
@@ -529,6 +617,9 @@ fn handle_row_pointer(
     }
 
     if response.double_clicked() {
+        if let Some(fid) = ui.memory(|m| m.focused()) {
+            ui.memory_mut(|m| m.surrender_focus(fid));
+        }
         if let Some(pos) = response.interact_pointer_pos() {
             let col = col_from_x(pos.x);
             let (ws, we) = word_bounds_at(&line.plain, col);
@@ -565,24 +656,29 @@ fn handle_row_pointer(
     }
 
     if response.drag_started() {
-        if let Some(pos) = response.interact_pointer_pos() {
-            let col = col_from_x(pos.x);
-            state.selection_anchor = Some(CellPos { line: row_idx, col });
-            state.selection_head = Some(CellPos { line: row_idx, col });
-            state.dragging = true;
+        if let Some(fid) = ui.memory(|m| m.focused()) {
+            ui.memory_mut(|m| m.surrender_focus(fid));
         }
-    }
-
-    if state.dragging {
-        if ui.input(|i| i.pointer.primary_down()) {
-            if let Some(pointer) = ui.input(|i| i.pointer.hover_pos()) {
-                if response.rect.y_range().contains(pointer.y) {
-                    let col = col_from_x(pointer.x);
-                    state.selection_head = Some(CellPos { line: row_idx, col });
-                }
-            }
-        } else {
-            state.dragging = false;
+        // Anchor at the exact mouse-down origin (`press_origin`) rather than the
+        // post-threshold drag position so the first character is never skipped.
+        let anchor_pos = ui
+            .input(|i| i.pointer.press_origin())
+            .or_else(|| response.interact_pointer_pos());
+        if let Some(pos) = anchor_pos {
+            let anchor_col = col_from_x(pos.x);
+            let head_col = response
+                .interact_pointer_pos()
+                .map(|p| col_from_x(p.x))
+                .unwrap_or(anchor_col);
+            state.selection_anchor = Some(CellPos {
+                line: row_idx,
+                col: anchor_col,
+            });
+            state.selection_head = Some(CellPos {
+                line: row_idx,
+                col: head_col,
+            });
+            state.dragging = true;
         }
     }
 }
@@ -601,14 +697,28 @@ fn paint_terminal_line(
     bold_font: &FontId,
     char_width: f32,
     row_height: f32,
+    max_cols: usize,
     raw_ansi_mode: bool,
     selection_range: Option<(CellPos, CellPos)>,
     search_hits: Option<&Vec<(usize, usize, bool)>>,
     galley_cache: &mut HashMap<u64, (usize, usize, Arc<egui::Galley>)>,
 ) {
     let painter = ui.painter();
+    let overflowed = if raw_ansi_mode {
+        line.raw.chars().count() > max_cols
+    } else {
+        line.plain.chars().count() > max_cols
+    };
+    let trunc_cols = if overflowed {
+        Some(max_cols.saturating_sub(4))
+    } else {
+        None
+    };
+    let max_text_x = trunc_cols
+        .map(|c| text_origin.x + c as f32 * char_width)
+        .unwrap_or(row_rect.max.x);
 
-    // 1. ANSI span background fills.
+    // 1. ANSI span background fills (clamped before the `...` overflow pill).
     if !raw_ansi_mode {
         let mut col_offset = 0usize;
         for span in &line.spans {
@@ -616,22 +726,27 @@ fn paint_terminal_line(
             let (_, bg_opt) = palette.resolve_style(span.style);
             if let Some(bg_col) = bg_opt {
                 let x0 = text_origin.x + col_offset as f32 * char_width;
-                let x1 = x0 + span_cols as f32 * char_width;
-                let bg_rect = Rect::from_min_max(
-                    Pos2::new(x0, row_rect.min.y),
-                    Pos2::new(x1, row_rect.max.y),
-                );
-                painter.rect_filled(bg_rect, 0.0, bg_col);
+                let x1 = (x0 + span_cols as f32 * char_width).min(max_text_x);
+                if x1 > x0 {
+                    let bg_rect = Rect::from_min_max(
+                        Pos2::new(x0, row_rect.min.y),
+                        Pos2::new(x1, row_rect.max.y),
+                    );
+                    painter.rect_filled(bg_rect, 0.0, bg_col);
+                }
             }
             col_offset += span_cols;
         }
     }
 
-    // 2. Search match highlights.
+    // 2. Search match highlights (clamped before the `...` overflow pill).
     if let Some(hits) = search_hits {
         for &(c0, c1, is_active) in hits {
             let x0 = text_origin.x + c0 as f32 * char_width;
-            let x1 = text_origin.x + c1 as f32 * char_width;
+            let x1 = (text_origin.x + c1 as f32 * char_width).min(max_text_x);
+            if x1 <= x0 {
+                continue;
+            }
             let fill = if is_active {
                 ThemePalette::rgba(palette.search_active_bg)
             } else {
@@ -648,7 +763,7 @@ fn paint_terminal_line(
         }
     }
 
-    // 3. Selection highlight.
+    // 3. Selection highlight (clamped before the `...` overflow pill).
     if let Some((start, end)) = selection_range {
         if row_idx >= start.line && row_idx <= end.line {
             let line_cols = line.plain.chars().count();
@@ -660,15 +775,17 @@ fn paint_terminal_line(
             };
             if sel_c1 > sel_c0 {
                 let x0 = text_origin.x + sel_c0 as f32 * char_width;
-                let x1 = text_origin.x + sel_c1 as f32 * char_width;
-                painter.rect_filled(
-                    Rect::from_min_max(
-                        Pos2::new(x0, row_rect.min.y),
-                        Pos2::new(x1, row_rect.max.y),
-                    ),
-                    0.0,
-                    ThemePalette::rgba(palette.selection_bg),
-                );
+                let x1 = (text_origin.x + sel_c1 as f32 * char_width).min(max_text_x);
+                if x1 > x0 {
+                    painter.rect_filled(
+                        Rect::from_min_max(
+                            Pos2::new(x0, row_rect.min.y),
+                            Pos2::new(x1, row_rect.max.y),
+                        ),
+                        0.0,
+                        ThemePalette::rgba(palette.selection_bg),
+                    );
+                }
             }
         }
     }
@@ -684,17 +801,41 @@ fn paint_terminal_line(
             if (*plen, *slen) == sig {
                 Arc::clone(cached)
             } else {
-                let g = build_line_galley(ui, line, palette, mono_font, bold_font, raw_ansi_mode);
+                let g = build_line_galley(
+                    ui,
+                    line,
+                    palette,
+                    mono_font,
+                    bold_font,
+                    raw_ansi_mode,
+                    trunc_cols,
+                );
                 galley_cache.insert(abs_line_id, (sig.0, sig.1, Arc::clone(&g)));
                 g
             }
         } else {
-            let g = build_line_galley(ui, line, palette, mono_font, bold_font, raw_ansi_mode);
+            let g = build_line_galley(
+                ui,
+                line,
+                palette,
+                mono_font,
+                bold_font,
+                raw_ansi_mode,
+                trunc_cols,
+            );
             galley_cache.insert(abs_line_id, (sig.0, sig.1, Arc::clone(&g)));
             g
         }
     } else {
-        build_line_galley(ui, line, palette, mono_font, bold_font, raw_ansi_mode)
+        build_line_galley(
+            ui,
+            line,
+            palette,
+            mono_font,
+            bold_font,
+            raw_ansi_mode,
+            trunc_cols,
+        )
     };
     let y_offset = ((row_height - galley.size().y) * 0.5).max(0.0).round();
     painter.galley(
@@ -702,6 +843,34 @@ fn paint_terminal_line(
         galley,
         palette.terminal_fg(),
     );
+
+    if overflowed {
+        // Visually distinct `...` pill badge at the right edge (clearly UI chrome,
+        // distinct from MUD game text; full line remains intact for copy & UIA).
+        let badge_w = (char_width * 3.0 + 8.0).round();
+        let badge_h = (row_height - 4.0).max(12.0).round();
+        let badge_rect = Rect::from_min_size(
+            Pos2::new(
+                (row_rect.max.x - badge_w - 8.0).round(),
+                (row_rect.center().y - badge_h * 0.5).round(),
+            ),
+            Vec2::new(badge_w, badge_h),
+        );
+        painter.rect_filled(badge_rect, CornerRadius::same(3), palette.elevated_bg());
+        painter.rect_stroke(
+            badge_rect,
+            CornerRadius::same(3),
+            Stroke::new(1.0, palette.border()),
+            egui::StrokeKind::Inside,
+        );
+        painter.text(
+            badge_rect.center(),
+            Align2::CENTER_CENTER,
+            "...",
+            FontId::proportional((mono_font.size - 2.0).clamp(10.0, 14.0)),
+            palette.muted_fg(),
+        );
+    }
 }
 
 fn build_line_galley(
@@ -711,14 +880,19 @@ fn build_line_galley(
     mono_font: &FontId,
     bold_font: &FontId,
     raw_ansi_mode: bool,
+    trunc_cols: Option<usize>,
 ) -> Arc<egui::Galley> {
     let mut job = LayoutJob::default();
     job.wrap.max_width = f32::INFINITY;
 
     if raw_ansi_mode {
         let escaped = line.raw.replace('\x1b', "ESC");
+        let text: String = match trunc_cols {
+            Some(max_c) => escaped.chars().take(max_c).collect(),
+            None => escaped,
+        };
         job.append(
-            &escaped,
+            &text,
             0.0,
             TextFormat {
                 font_id: mono_font.clone(),
@@ -727,7 +901,11 @@ fn build_line_galley(
             },
         );
     } else {
+        let mut remaining = trunc_cols.unwrap_or(usize::MAX);
         for span in &line.spans {
+            if remaining == 0 {
+                break;
+            }
             let (fg, _) = palette.resolve_style(span.style);
             let font_id = if span.style.bold {
                 bold_font.clone()
@@ -739,17 +917,22 @@ fn build_line_galley(
             } else {
                 Stroke::NONE
             };
-            job.append(
-                &span.text,
-                0.0,
-                TextFormat {
-                    font_id,
-                    color: fg,
-                    italics: span.style.italic,
-                    underline,
-                    ..Default::default()
-                },
-            );
+            let fmt = TextFormat {
+                font_id,
+                color: fg,
+                italics: span.style.italic,
+                underline,
+                ..Default::default()
+            };
+            let span_chars = span.text.chars().count();
+            if span_chars <= remaining {
+                job.append(&span.text, 0.0, fmt);
+                remaining -= span_chars;
+            } else {
+                let cut: String = span.text.chars().take(remaining).collect();
+                job.append(&cut, 0.0, fmt);
+                remaining = 0;
+            }
         }
     }
 
