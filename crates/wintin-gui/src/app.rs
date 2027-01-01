@@ -76,6 +76,9 @@ pub struct WinTinApp {
     session_uia_cache: HashMap<u64, UiaSessionCache>,
     pub detached_sessions: BTreeSet<u64>,
     pub detached_positions: HashMap<u64, Pos2>,
+    pub detached_sizes: HashMap<u64, Vec2>,
+    pub session_surface_sizes: HashMap<u64, Vec2>,
+    pub last_active_surface_size: Option<Vec2>,
     pub detached_outer_rects: HashMap<u64, Rect>,
     /// `(ses_id, global_cursor_anchor, is_over_main_window)` while dragging a popped-out OS window.
     pub detached_drag: Option<(u64, Pos2, bool)>,
@@ -165,6 +168,9 @@ impl WinTinApp {
             session_uia_cache: HashMap::new(),
             detached_sessions: BTreeSet::new(),
             detached_positions: HashMap::new(),
+            detached_sizes: HashMap::new(),
+            session_surface_sizes: HashMap::new(),
+            last_active_surface_size: None,
             detached_outer_rects: HashMap::new(),
             detached_drag: None,
             detached_drop_target: None,
@@ -512,6 +518,10 @@ impl WinTinApp {
                 }
 
                 if spec.detached_window {
+                    if let Some(sz) = self.last_active_surface_size {
+                        self.detached_sizes
+                            .insert(ses_id, Vec2::new(sz.x.max(480.0), sz.y.max(320.0)));
+                    }
                     self.detached_sessions.insert(ses_id);
                     if let Some(prev) = prev_active.filter(|&i| i < self.engine.sessions.len()) {
                         self.engine.active_session = Some(prev);
@@ -530,8 +540,18 @@ impl WinTinApp {
         }
     }
 
-    /// Detach a session by ID into its own independent OS window.
+    /// Detach a session by ID into its own independent OS window, preserving the
+    /// exact MUD surface geometry of the active docked tab.
     pub fn detach_session(&mut self, ses_id: u64) {
+        if let Some(sz) = self
+            .session_surface_sizes
+            .get(&ses_id)
+            .copied()
+            .or(self.last_active_surface_size)
+        {
+            self.detached_sizes
+                .insert(ses_id, Vec2::new(sz.x.max(480.0), sz.y.max(320.0)));
+        }
         self.detached_sessions.insert(ses_id);
         self.dock.remove_tab(&TabId::Session(ses_id));
         if self.engine.active_session().is_some_and(|s| s.id == ses_id) {
@@ -1016,6 +1036,13 @@ impl WinTinApp {
                 // Pane body
                 let active_tab = tabs[*active].clone();
                 if body_rect.height() > 16.0 && body_rect.width() > 16.0 {
+                    let sz = body_rect.size();
+                    if leaf_id == self.dock.focused_leaf || self.last_active_surface_size.is_none() {
+                        self.last_active_surface_size = Some(sz);
+                    }
+                    if let TabId::Session(ses_id) = active_tab {
+                        self.session_surface_sizes.insert(ses_id, sz);
+                    }
                     ui.scope_builder(egui::UiBuilder::new().max_rect(body_rect), |ui| {
                         ui.set_clip_rect(body_rect);
                         self.render_tab_body(ui, ctx, leaf_id, &active_tab);
@@ -1361,10 +1388,15 @@ impl WinTinApp {
             let title = format!("WinTin26 - {disp_title} ({ses_host}:{ses_port})");
             let vp_id = ViewportId::from_hash_of(("wintin_detached_session", ses_id));
 
+            let inner_size = self
+                .detached_sizes
+                .get(&ses_id)
+                .copied()
+                .unwrap_or(Vec2::new(920.0, 640.0));
             let mut builder = ViewportBuilder::default()
                 .with_title(title)
                 .with_icon(crate::app_icon())
-                .with_inner_size(Vec2::new(920.0, 640.0))
+                .with_inner_size(inner_size)
                 .with_min_inner_size(Vec2::new(480.0, 320.0));
             if let Some(pos) = self.detached_positions.get(&ses_id) {
                 builder = builder.with_position(*pos);
@@ -1474,12 +1506,14 @@ impl WinTinApp {
                 self.session_scripts.remove(&ses_id);
                 self.detached_sessions.remove(&ses_id);
                 self.detached_positions.remove(&ses_id);
+                self.detached_sizes.remove(&ses_id);
                 self.detached_outer_rects.remove(&ses_id);
                 self.engine
                     .handle_session_closed(&ses_name, Some("Closed by user"));
                 self.process_engine_events();
             } else if should_dock {
                 self.detached_positions.remove(&ses_id);
+                self.detached_sizes.remove(&ses_id);
                 self.detached_outer_rects.remove(&ses_id);
                 if let Some((leaf_id, zone)) = self.detached_drop_target.take() {
                     self.detached_sessions.remove(&ses_id);
