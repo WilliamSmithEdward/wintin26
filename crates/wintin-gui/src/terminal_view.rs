@@ -347,11 +347,13 @@ pub fn show_terminal_viewport(
                 Pos2::new(canvas_rect.min.x, row_y),
                 Vec2::new(avail_w, row_height),
             );
-            let response = ui.interact(
-                rect,
-                ui.scope_id().with((id_salt, "row", row_idx)),
-                Sense::click_and_drag(),
-            );
+            let response = ui
+                .interact(
+                    rect,
+                    ui.scope_id().with((id_salt, "row", row_idx)),
+                    Sense::click_and_drag(),
+                )
+                .on_hover_cursor(CursorIcon::Text);
 
             let line = &buffer.lines()[row_idx];
             let text_origin = Pos2::new((rect.min.x + padding_x).round(), rect.min.y);
@@ -456,6 +458,35 @@ pub fn show_terminal_viewport(
                     }
                 }
             });
+        }
+
+        // Smooth, continuous drag-selection tracking across rows and viewport edges
+        // (never stalls when dragging fast or past the top/bottom/left/right edges).
+        if state.dragging {
+            if ui.input(|i| i.pointer.primary_down()) {
+                if let Some(pointer) = ui.input(|i| i.pointer.latest_pos()) {
+                    if total_rows > 0 {
+                        let rel_y = pointer.y - (canvas_rect.min.y + top_pad);
+                        let raw_row = (rel_y / row_height).floor() as isize;
+                        let clamped_row = raw_row
+                            .clamp(first_row as isize, (last_row.saturating_sub(1)) as isize)
+                            as usize;
+                        let text_x = (canvas_rect.min.x + padding_x).round();
+                        let line_len = buffer.lines()[clamped_row].plain.chars().count();
+                        let col = if pointer.x <= text_x {
+                            0
+                        } else {
+                            (((pointer.x - text_x) / char_width).round() as usize).min(line_len)
+                        };
+                        state.selection_head = Some(CellPos {
+                            line: clamped_row,
+                            col,
+                        });
+                    }
+                }
+            } else {
+                state.dragging = false;
+            }
         }
     });
 
@@ -603,24 +634,26 @@ fn handle_row_pointer(
         if let Some(fid) = ui.memory(|m| m.focused()) {
             ui.memory_mut(|m| m.surrender_focus(fid));
         }
-        if let Some(pos) = response.interact_pointer_pos() {
-            let col = col_from_x(pos.x);
-            state.selection_anchor = Some(CellPos { line: row_idx, col });
-            state.selection_head = Some(CellPos { line: row_idx, col });
+        // Anchor at the exact mouse-down origin (`press_origin`) rather than the
+        // post-threshold drag position so the first character is never skipped.
+        let anchor_pos = ui
+            .input(|i| i.pointer.press_origin())
+            .or_else(|| response.interact_pointer_pos());
+        if let Some(pos) = anchor_pos {
+            let anchor_col = col_from_x(pos.x);
+            let head_col = response
+                .interact_pointer_pos()
+                .map(|p| col_from_x(p.x))
+                .unwrap_or(anchor_col);
+            state.selection_anchor = Some(CellPos {
+                line: row_idx,
+                col: anchor_col,
+            });
+            state.selection_head = Some(CellPos {
+                line: row_idx,
+                col: head_col,
+            });
             state.dragging = true;
-        }
-    }
-
-    if state.dragging {
-        if ui.input(|i| i.pointer.primary_down()) {
-            if let Some(pointer) = ui.input(|i| i.pointer.hover_pos()) {
-                if response.rect.y_range().contains(pointer.y) {
-                    let col = col_from_x(pointer.x);
-                    state.selection_head = Some(CellPos { line: row_idx, col });
-                }
-            }
-        } else {
-            state.dragging = false;
         }
     }
 }
