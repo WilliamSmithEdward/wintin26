@@ -1,16 +1,16 @@
-//! High-performance virtualized 2026 Terminal Viewport widget (`egui`).
+//! High-performance virtualized Terminal Viewport (`egui`).
 //!
-//! Renders only visible rows (`O(visible_rows)` per frame, smooth at 200,000+ lines),
-//! draws true ANSI foreground + background rectangles (fixing WinTin 95's `RGB(1,0,0)` bug),
-//! supports exact character-cell multi-line selection (fixing WinTin 95's raw-ANSI
-//! column offset bug), live Ctrl+F search highlights, clickable URLs, and a floating
-//! scroll-lock pill when scrolled back in history.
+//! - Bottom-anchored output (sits flush above the command bar with zero gap).
+//! - Deterministic exact-pixel tail locking (zero 1-frame `stick_to_bottom` lag,
+//!   zero bounce or flicker when bursts of MUD lines arrive).
+//! - O(visible_rows) rendering at 200,000+ lines with exact character-cell
+//!   selection, live Ctrl+F search highlights, and clickable URLs.
 
 use crate::fonts::MONO_BOLD_FAMILY;
-use crate::theme::ThemePalette;
+use crate::theme::{card_frame, ThemePalette};
 use egui::{
-    Align2, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Id, Key, Margin, Modifiers,
-    Pos2, Rect, Response, RichText, ScrollArea, Sense, Stroke, TextFormat, TextStyle, Ui, Vec2,
+    Align2, CornerRadius, CursorIcon, FontFamily, FontId, Id, Key, Margin, Modifiers, Pos2, Rect,
+    Response, RichText, ScrollArea, Sense, Stroke, TextFormat, TextStyle, Ui, Vec2,
     text::LayoutJob,
 };
 use std::collections::HashMap;
@@ -148,10 +148,14 @@ impl TerminalViewState {
         let step = visible_rows.saturating_sub(2).max(1);
         if up {
             self.follow_tail = false;
-            let current = self.scroll_to_line.unwrap_or_else(|| total_rows.saturating_sub(1));
+            let current = self
+                .scroll_to_line
+                .unwrap_or_else(|| total_rows.saturating_sub(1));
             self.scroll_to_line = Some(current.saturating_sub(step));
         } else {
-            let current = self.scroll_to_line.unwrap_or_else(|| total_rows.saturating_sub(1));
+            let current = self
+                .scroll_to_line
+                .unwrap_or_else(|| total_rows.saturating_sub(1));
             let next = (current + step).min(total_rows.saturating_sub(1));
             if next + 1 >= total_rows {
                 self.jump_to_bottom();
@@ -199,7 +203,7 @@ impl TerminalViewState {
     }
 }
 
-/// Render the virtualized terminal viewport inside `ui` and return any emitted actions.
+/// Render the virtualized bottom-anchored terminal viewport and return emitted actions.
 #[allow(clippy::too_many_arguments)]
 pub fn show_terminal_viewport(
     ui: &mut Ui,
@@ -222,14 +226,28 @@ pub fn show_terminal_viewport(
         (cw, rh)
     });
     let row_height = (base_height * line_height_mult).ceil();
-    let total_rows = buffer.len().max(1);
+    // Exclude trailing empty cursor line(s) created by `\r\n` so the last visible line
+    // sits tightly above the command bar with zero wasted bottom gap.
+    let mut total_rows = buffer.len();
+    while total_rows > 0 && buffer.lines()[total_rows - 1].plain.is_empty() {
+        total_rows -= 1;
+    }
     let outer_rect = ui.available_rect_before_wrap();
-    let visible_rows_est = ((outer_rect.height() / row_height).floor() as usize).max(1);
+    let viewport_h = outer_rect.height().max(row_height);
+    let visible_rows_est = ((viewport_h / row_height).floor() as usize).max(1);
     let padding_x = 12.0f32;
     let padding_y = 8.0f32;
+    let bottom_pad = 4.0f32;
 
-    // Paint solid terminal background across the full central area.
-    ui.painter().rect_filled(outer_rect, 0.0, palette.terminal_bg());
+    // Solid terminal background across the entire viewport.
+    ui.painter()
+        .rect_filled(outer_rect, 0.0, palette.terminal_bg());
+
+    // Bottom-anchor content so output always sits flush above the command bar with zero gap.
+    let content_rows_h = total_rows as f32 * row_height + bottom_pad;
+    let top_pad = (viewport_h - content_rows_h).max(0.0).floor();
+    let total_h = (top_pad + content_rows_h).max(viewport_h);
+    let exact_bottom = (total_h - viewport_h).max(0.0);
 
     // Index search matches by row for O(1) lookup during visible-row painting.
     let mut matches_by_row: HashMap<usize, Vec<(usize, usize, bool)>> = HashMap::new();
@@ -246,39 +264,60 @@ pub fn show_terminal_viewport(
     let mut clicked_without_drag = false;
     let mut hovered_url: Option<String> = None;
 
-    // Detect upward mouse wheel over terminal to immediately unlock follow_tail.
-    if outer_rect.contains(ui.input(|i| i.pointer.hover_pos()).unwrap_or(Pos2::ZERO)) {
-        let scroll_delta_y = ui.input(|i| i.smooth_scroll_delta.y);
-        if scroll_delta_y > 1.0 {
-            state.follow_tail = false;
+    // Explicitly unlock tail-follow ONLY on user upward scroll (never when new MUD lines arrive).
+    let mut scrolled_up_this_frame = false;
+    if let Some(hover_pos) = ui.input(|i| i.pointer.hover_pos()) {
+        if outer_rect.contains(hover_pos) {
+            let scroll_delta_y = ui.input(|i| i.smooth_scroll_delta.y);
+            if scroll_delta_y > 0.5 && exact_bottom > 1.0 {
+                state.follow_tail = false;
+                scrolled_up_this_frame = true;
+            }
         }
     }
 
     let mut scroll = ScrollArea::vertical()
         .id_salt(id_salt)
         .auto_shrink([false, false])
-        .stick_to_bottom(state.follow_tail);
+        .stick_to_bottom(false);
 
     if let Some(target_row) = state.scroll_to_line.take() {
-        let target_y = (target_row as f32 * row_height - outer_rect.height() * 0.35).max(0.0);
+        let target_y =
+            (top_pad + target_row as f32 * row_height - viewport_h * 0.35).clamp(0.0, exact_bottom);
         scroll = scroll.vertical_scroll_offset(target_y);
+    } else if state.follow_tail {
+        // Exact deterministic bottom offset on the same frame new lines arrive: zero bounce/flicker!
+        scroll = scroll.vertical_scroll_offset(exact_bottom);
     }
 
-    let scroll_output = scroll.show_rows(ui, row_height, total_rows, |ui, row_range| {
-        ui.spacing_mut().item_spacing.y = 0.0;
+    let scroll_output = scroll.show_viewport(ui, |ui, viewport| {
         let avail_w = ui.available_width().max(200.0);
+        let (canvas_rect, _) =
+            ui.allocate_exact_size(Vec2::new(avail_w, total_h), Sense::hover());
 
-        for row_idx in row_range {
-            let (rect, response) =
-                ui.allocate_exact_size(Vec2::new(avail_w, row_height), Sense::click_and_drag());
+        if total_rows == 0 {
+            return;
+        }
 
-            if row_idx >= buffer.len() {
-                continue;
-            }
+        let first_row = ((viewport.min.y - top_pad).max(0.0) / row_height).floor() as usize;
+        let last_row =
+            (((viewport.max.y - top_pad).max(0.0) / row_height).ceil() as usize).min(total_rows);
+
+        for row_idx in first_row..last_row {
+            let row_y = (canvas_rect.min.y + top_pad + row_idx as f32 * row_height).round();
+            let rect = Rect::from_min_size(
+                Pos2::new(canvas_rect.min.x, row_y),
+                Vec2::new(avail_w, row_height),
+            );
+            let response = ui.interact(
+                rect,
+                ui.scope_id().with((id_salt, "row", row_idx)),
+                Sense::click_and_drag(),
+            );
+
             let line = &buffer.lines()[row_idx];
-            let text_origin = Pos2::new(rect.min.x + padding_x, rect.min.y);
+            let text_origin = Pos2::new((rect.min.x + padding_x).round(), rect.min.y);
 
-            // Handle mouse selection interactions.
             handle_row_pointer(
                 ui,
                 &response,
@@ -292,7 +331,6 @@ pub fn show_terminal_viewport(
                 &mut actions,
             );
 
-            // Paint line content: background spans, search highlights, selection, text.
             paint_terminal_line(
                 ui,
                 rect,
@@ -309,7 +347,6 @@ pub fn show_terminal_viewport(
                 matches_by_row.get(&row_idx),
             );
 
-            // Context menu on right-click.
             response.context_menu(|ui| {
                 let has_sel = state.has_selection();
                 if ui
@@ -322,7 +359,7 @@ pub fn show_terminal_viewport(
                     ui.close();
                 }
                 if ui
-                    .add_enabled(has_sel, egui::Button::new("Save Selection to File..."))
+                    .add_enabled(has_sel, egui::Button::new("Save Selection..."))
                     .clicked()
                 {
                     if let Some(txt) = state.selected_text(buffer) {
@@ -335,11 +372,11 @@ pub fn show_terminal_viewport(
                     ui.close();
                 }
                 ui.separator();
-                if ui.button("Find in Output   Ctrl+F").clicked() {
+                if ui.button("Find   Ctrl+F").clicked() {
                     state.open_search();
                     ui.close();
                 }
-                if ui.button("Clear Buffer").clicked() {
+                if ui.button("Clear Output").clicked() {
                     state.clear_selection();
                     actions.push(TerminalAction::ClearBuffer);
                     ui.close();
@@ -348,20 +385,18 @@ pub fn show_terminal_viewport(
         }
     });
 
-    // Determine whether scroll viewport is currently at the bottom.
-    let content_h = scroll_output.content_size.y;
-    let viewport_h = scroll_output.inner_rect.height();
-    let max_offset = (content_h - viewport_h).max(0.0);
-    let at_bottom = max_offset <= 1.0
-        || scroll_output.state.clamped_offset().y >= max_offset - row_height * 1.5;
-
-    if at_bottom && !state.follow_tail && !state.dragging {
+    // Update follow_tail only from explicit user scroll gestures.
+    let cur_offset = scroll_output.state.clamped_offset().y;
+    let at_bottom = exact_bottom <= 1.0 || cur_offset >= exact_bottom - row_height * 0.5;
+    if at_bottom && !state.follow_tail && !scrolled_up_this_frame && !state.dragging {
         state.follow_tail = true;
         state.unread_while_scrolled = 0;
     } else if !at_bottom
         && state.follow_tail
-        && scroll_output.state.clamped_offset().y < max_offset - row_height * 2.0
+        && ui.input(|i| i.pointer.primary_down())
+        && cur_offset < exact_bottom - row_height * 1.5
     {
+        // User actively dragged the scrollbar thumb upward.
         state.follow_tail = false;
     }
 
@@ -373,14 +408,12 @@ pub fn show_terminal_viewport(
         actions.push(TerminalAction::FocusInput);
     }
 
-    // Floating Search Overlay (top-right inside terminal viewport).
     if state.search_open {
-        show_search_overlay(ui, outer_rect, state, palette, padding_x, padding_y);
+        show_search_overlay(ui, id_salt, outer_rect, state, palette, padding_x, padding_y);
     }
 
-    // Floating Scroll-Lock "Jump to bottom" pill (bottom-right when scrolled up).
-    if !state.follow_tail {
-        show_scroll_lock_pill(ui, outer_rect, state, palette);
+    if !state.follow_tail && exact_bottom > 1.0 {
+        show_scroll_lock_pill(ui, id_salt, outer_rect, state, palette);
     }
 
     (actions, visible_rows_est)
@@ -448,8 +481,8 @@ fn handle_row_pointer(
     if response.clicked() {
         if let Some(pos) = response.interact_pointer_pos() {
             let col = col_from_x(pos.x);
-            let ctrl_or_plain_url = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
-            if ctrl_or_plain_url {
+            let ctrl_or_cmd = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
+            if ctrl_or_cmd {
                 if let Some(url) = find_url_at_col(&line.plain, col) {
                     actions.push(TerminalAction::OpenUrl(url.to_string()));
                     return;
@@ -505,7 +538,7 @@ fn paint_terminal_line(
 ) {
     let painter = ui.painter();
 
-    // 1. Paint ANSI span background fills first.
+    // 1. ANSI span background fills.
     if !raw_ansi_mode {
         let mut col_offset = 0usize;
         for span in &line.spans {
@@ -524,7 +557,7 @@ fn paint_terminal_line(
         }
     }
 
-    // 2. Paint search match highlights.
+    // 2. Search match highlights.
     if let Some(hits) = search_hits {
         for &(c0, c1, is_active) in hits {
             let x0 = text_origin.x + c0 as f32 * char_width;
@@ -545,7 +578,7 @@ fn paint_terminal_line(
         }
     }
 
-    // 3. Paint selection rectangle if this row intersects selection.
+    // 3. Selection highlight.
     if let Some((start, end)) = selection_range {
         if row_idx >= start.line && row_idx <= end.line {
             let line_cols = line.plain.chars().count();
@@ -570,7 +603,7 @@ fn paint_terminal_line(
         }
     }
 
-    // 4. Build single LayoutJob for this visible row and paint text cleanly.
+    // 4. Layout and paint text snapped to integer pixels.
     let mut job = LayoutJob::default();
     job.wrap.max_width = f32::INFINITY;
 
@@ -615,7 +648,7 @@ fn paint_terminal_line(
     }
 
     let galley = ui.fonts_mut(|f| f.layout_job(job));
-    let y_offset = ((row_height - galley.size().y) * 0.5).max(0.0);
+    let y_offset = ((row_height - galley.size().y) * 0.5).max(0.0).round();
     painter.galley(
         Pos2::new(text_origin.x, row_rect.min.y + y_offset),
         galley,
@@ -625,31 +658,31 @@ fn paint_terminal_line(
 
 fn show_search_overlay(
     ui: &mut Ui,
+    id_salt: &str,
     outer_rect: Rect,
     state: &mut TerminalViewState,
     palette: &ThemePalette,
     pad_x: f32,
     pad_y: f32,
 ) {
-    let overlay_w = 360.0f32.min(outer_rect.width() - pad_x * 2.0).max(220.0);
+    let overlay_w = 350.0f32.min(outer_rect.width() - pad_x * 2.0).max(220.0);
     let pos = Pos2::new(outer_rect.max.x - overlay_w - pad_x, outer_rect.min.y + pad_y);
 
-    egui::Area::new(Id::unique("terminal_search_overlay"))
+    egui::Area::new(Id::unique((id_salt, "search_overlay")))
         .fixed_pos(pos)
         .order(egui::Order::Foreground)
         .show(ui.ctx(), |ui| {
-            egui::Frame::new()
+            card_frame(palette)
                 .fill(palette.surface_bg())
-                .stroke(Stroke::new(1.0, palette.border()))
-                .corner_radius(CornerRadius::same(8))
                 .inner_margin(Margin::symmetric(8, 6))
                 .show(ui, |ui| {
                     ui.set_width(overlay_w - 16.0);
                     ui.horizontal(|ui| {
                         let resp = ui.add(
                             egui::TextEdit::singleline(&mut state.search_query)
-                                .desired_width(160.0)
-                                .hint_text("Find in scrollback...")
+                                .id(Id::unique((id_salt, "search_input")))
+                                .desired_width(155.0)
+                                .hint_text("Find...")
                                 .font(TextStyle::Body),
                         );
                         if state.focus_search_next {
@@ -677,22 +710,20 @@ fn show_search_overlay(
                             state.search_dirty = true;
                         }
 
-                        let label = if state.search_query.is_empty() {
-                            "0/0".to_string()
-                        } else if state.search_matches.is_empty() {
+                        let label = if state.search_query.is_empty() || state.search_matches.is_empty() {
                             "0/0".to_string()
                         } else {
                             format!("{}/{}", state.search_current + 1, state.search_matches.len())
                         };
                         ui.label(RichText::new(label).small().color(palette.muted_fg()));
 
-                        if ui.small_button("<").on_hover_text("Previous match").clicked() {
+                        if ui.small_button("<").clicked() {
                             step_search(state, true);
                         }
-                        if ui.small_button(">").on_hover_text("Next match").clicked() {
+                        if ui.small_button(">").clicked() {
                             step_search(state, false);
                         }
-                        if ui.small_button("×").on_hover_text("Close (Esc)").clicked() {
+                        if ui.small_button("×").clicked() {
                             state.close_search();
                         }
                     });
@@ -719,30 +750,26 @@ fn step_search(state: &mut TerminalViewState, backwards: bool) {
 
 fn show_scroll_lock_pill(
     ui: &mut Ui,
+    id_salt: &str,
     outer_rect: Rect,
     state: &mut TerminalViewState,
     palette: &ThemePalette,
 ) {
     let label = if state.unread_while_scrolled > 0 {
-        format!("Jump to bottom ({} new lines)", state.unread_while_scrolled)
+        format!("Bottom ({} new)", state.unread_while_scrolled)
     } else {
-        "Scrollback paused: Jump to bottom".to_string()
+        "Bottom".to_string()
     };
 
-    egui::Area::new(Id::unique("terminal_scroll_lock_pill"))
-        .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-18.0, -12.0))
+    egui::Area::new(Id::unique((id_salt, "scroll_lock_pill")))
+        .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-16.0, -10.0))
         .constrain_to(outer_rect)
         .order(egui::Order::Foreground)
         .show(ui.ctx(), |ui| {
-            let btn = egui::Button::new(
-                RichText::new(label)
-                    .size(12.0)
-                    .strong()
-                    .color(Color32::WHITE),
-            )
-            .fill(palette.warning().gamma_multiply(0.92))
-            .stroke(Stroke::new(1.0, palette.border()))
-            .corner_radius(CornerRadius::same(14));
+            let btn = egui::Button::new(RichText::new(label).small().color(palette.terminal_fg()))
+                .fill(palette.elevated_bg())
+                .stroke(Stroke::new(1.0, palette.border()))
+                .corner_radius(CornerRadius::same(12));
 
             if ui.add(btn).clicked() {
                 state.jump_to_bottom();
@@ -774,9 +801,11 @@ fn word_bounds_at(line: &str, col: usize) -> (usize, usize) {
 fn find_url_at_col(line: &str, col: usize) -> Option<&str> {
     let mut char_idx = 0usize;
     for token in line.split_inclusive(' ') {
-        let trimmed = token.trim_end_matches(|c: char| c.is_whitespace() || matches!(c, ')' | ']' | ',' | '.'));
+        let trimmed = token
+            .trim_end_matches(|c: char| c.is_whitespace() || matches!(c, ')' | ']' | ',' | '.'));
         let len = trimmed.chars().count();
-        if col >= char_idx && col < char_idx + len
+        if col >= char_idx
+            && col < char_idx + len
             && (trimmed.starts_with("http://") || trimmed.starts_with("https://"))
         {
             return Some(trimmed);

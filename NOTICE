@@ -11,6 +11,6 @@ Original TinTin / TinTin++ Authors (Public Domain, v1.64):
   Jeremy C. Jack, and L. Kahn
 
 Note:
-  WinTin26 is a clean Rust reimplementation honoring the design, command
+  WinTin26 is a Rust port and modernization honoring the design, command
   language, and spirit of WinTin 95 and TinTin++. Original WinTin 95 binary
   and source archives are not included in this repository.

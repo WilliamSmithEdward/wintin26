@@ -1,0 +1,18 @@
+# WinTin26 Repository Engineering Guidelines
+
+## Cubit / UIA Automation First
+
+When developing or modifying any GUI feature in WinTin26, always keep Cubit's ability to interface with WinTin26 over Windows UI Automation (AccessKit) as fast, efficient, and accurate as possible:
+
+- Preserve deterministic, session-scoped AccessKit labels on every interactive and telemetry control (`Command input (<name>)`, `Send`, `Session status (<name>)`, `Terminal output (<name>)`).
+- Keep all three UIA command submission paths working without requiring window focus: `ValuePattern.SetValue` with trailing `\n`/`\r\n`, `SetValue` + `Invoke` on `Send`, and `SetValue` + `Enter`.
+- Keep detached per-session OS windows (`WinTin26 - <name> (<host>:<port>)`) strictly isolated: input and output for a detached session must never steal focus from or mutate `active_session` in another window.
+- Expose structured plain-text state and recent output via read-only AccessKit values whenever adding new stateful UI features (avoid forcing agents to OCR screenshots).
+- Update `AgentUse.md` whenever UIA node names, status fields, or window conventions change, and cover UIA paths with `egui_kittest` tests in `crates/wintin-gui/tests/gui_tests.rs`.
+
+## Visual & Code Standards
+
+- **Palette**: Single matte charcoal UI with crisp white/grey text and accents; reserve vibrant color for MUD ANSI output (and pale yellow for local command echo).
+- **Less is more**: Avoid superfluous helper text, tutorial hints, redundant toolbar buttons, and duplicate styling code.
+- **DRY**: Reuse shared widget and frame builders from `crates/wintin-gui/src/theme.rs` instead of repeating ad-hoc `Frame`/`Button`/`Window` setup.
+- **Matched monospace fonts**: Always pair Regular and Bold from the same font family so ANSI bold spans never shift baseline or cell width.
