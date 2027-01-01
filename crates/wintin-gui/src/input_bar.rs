@@ -2,10 +2,8 @@
 //! completion, Shift+Enter multi-line batching, password masking, WinTin `VK_*`
 //! key macros, and full Windows UIA / AccessKit automation support.
 
-use crate::theme::{primary_button, surface_frame, ThemePalette};
-use egui::{
-    Align2, CornerRadius, FontId, Id, Key, Margin, Modifiers, RichText, Stroke, Ui, Vec2,
-};
+use crate::theme::{chip, input_box_frame, primary_button, surface_frame, ThemePalette};
+use egui::{Align2, FontId, Id, Key, Margin, Modifiers, RichText, Ui, Vec2};
 use std::collections::VecDeque;
 use wintin_core::WinTinEngine;
 
@@ -377,33 +375,9 @@ pub fn show_input_bar(
 
     surface_frame(palette, Margin::symmetric(10, 6)).show(ui, |ui| {
         ui.horizontal_centered(|ui| {
-            // Minimal unified charcoal prompt badge.
-            let prompt_resp = if password_mode {
-                egui::Frame::new()
-                    .fill(palette.elevated_bg())
-                    .stroke(Stroke::new(1.0, palette.border()))
-                    .corner_radius(CornerRadius::same(4))
-                    .inner_margin(Margin::symmetric(7, 3))
-                    .show(ui, |ui| {
-                        ui.label(
-                            RichText::new("Password")
-                                .small()
-                                .strong()
-                                .color(palette.muted_fg()),
-                        );
-                    })
-                    .response
-            } else {
-                let ses_badge = session_name
-                    .map(|n| format!("{n} >"))
-                    .unwrap_or_else(|| ">".to_string());
-                ui.label(
-                    RichText::new(ses_badge)
-                        .font(FontId::monospace(font_size.min(15.0)))
-                        .strong()
-                        .color(palette.muted_fg()),
-                )
-            };
+            if password_mode {
+                chip(ui, "Password", palette.muted_fg(), palette);
+            }
 
             let is_focused = ui.memory(|m| m.has_focus(input_id));
             if modal_open && is_focused {
@@ -463,33 +437,40 @@ pub fn show_input_bar(
             let avail_w = (ui.available_width() - send_btn_width - 8.0).max(120.0);
             let is_multiline = !password_mode && state.text.contains('\n');
             let input_hint = if password_mode { "Password" } else { "" };
-
-            let response = if is_multiline {
-                ui.add_sized(
-                    Vec2::new(avail_w, 58.0),
-                    egui::TextEdit::multiline(&mut state.text)
-                        .id(input_id)
-                        .interactive(!modal_open)
-                        .font(FontId::monospace(font_size.clamp(12.5, 18.0)))
-                        .desired_width(avail_w)
-                        .lock_focus(true)
-                        .hint_text(input_hint),
-                )
-            } else {
-                ui.add_sized(
-                    Vec2::new(avail_w, 30.0),
-                    egui::TextEdit::singleline(&mut state.text)
-                        .id(input_id)
-                        .interactive(!modal_open)
-                        .password(password_mode)
-                        .align(Align2::LEFT_CENTER)
-                        .font(FontId::monospace(font_size.clamp(12.5, 18.0)))
-                        .desired_width(avail_w)
-                        .lock_focus(true)
-                        .hint_text(input_hint),
-                )
-            };
-            let response = response.labelled_by(prompt_resp.id);
+            let response = input_box_frame(palette, is_focused && !modal_open)
+                .show(ui, |ui| {
+                    let inner_w = (avail_w - 20.0).max(80.0);
+                    let font = FontId::monospace(font_size.clamp(12.5, 18.0));
+                    if is_multiline {
+                        ui.add_sized(
+                            Vec2::new(inner_w, 48.0),
+                            egui::TextEdit::multiline(&mut state.text)
+                                .id(input_id)
+                                .frame(egui::Frame::NONE)
+                                .interactive(!modal_open)
+                                .font(font)
+                                .desired_width(inner_w)
+                                .lock_focus(true)
+                                .hint_text(input_hint),
+                        )
+                    } else {
+                        let line_h = ui.fonts_mut(|f| f.row_height(&font)).max(18.0);
+                        ui.add_sized(
+                            Vec2::new(inner_w, line_h),
+                            egui::TextEdit::singleline(&mut state.text)
+                                .id(input_id)
+                                .frame(egui::Frame::NONE)
+                                .interactive(!modal_open)
+                                .password(password_mode)
+                                .align(Align2::LEFT_CENTER)
+                                .font(font)
+                                .desired_width(inner_w)
+                                .lock_focus(true)
+                                .hint_text(input_hint),
+                        )
+                    }
+                })
+                .inner;
             let acc_label = match session_name {
                 Some(name) => format!("Command input ({name})"),
                 None => "Command input".to_string(),
@@ -563,7 +544,7 @@ pub fn show_input_bar(
             ui.horizontal_wrapped(|ui| {
                 for (idx, word) in state.tab_matches.iter().take(8).enumerate() {
                     let selected = idx == state.tab_index;
-                    let txt = RichText::new(word).small().monospace().color(if selected {
+                    let txt = RichText::new(word).small().color(if selected {
                         palette.terminal_fg()
                     } else {
                         palette.muted_fg()

@@ -9,7 +9,6 @@ use egui::{Color32, CornerRadius, CursorIcon, Pos2, Rect, Sense, Stroke, Ui, Vec
 pub enum TabId {
     Session(u64),
     ChildWindow(usize),
-    Profiles,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -163,6 +162,32 @@ impl DockState {
         );
         collapse_empty(&mut self.root);
 
+        if let Some(lid) = landed_leaf {
+            self.focused_leaf = lid;
+        } else {
+            self.open_or_focus(tab);
+        }
+    }
+
+    /// Drop an external tab (for example, dragged back from a detached OS window)
+    /// into `target_leaf` at `zone`.
+    pub fn drop_external_tab(&mut self, tab: TabId, target_leaf: u64, zone: DropZone) {
+        if self.is_empty() {
+            self.open_or_focus(tab);
+            return;
+        }
+        remove_tab_rec(&mut self.root, &tab);
+        let new_leaf_id = self.alloc_id();
+        let new_split_id = self.alloc_id();
+        let landed_leaf = apply_drop(
+            &mut self.root,
+            target_leaf,
+            tab.clone(),
+            zone,
+            new_leaf_id,
+            new_split_id,
+        );
+        collapse_empty(&mut self.root);
         if let Some(lid) = landed_leaf {
             self.focused_leaf = lid;
         } else {
@@ -510,4 +535,274 @@ pub fn handle_splitter(
         palette.border()
     };
     ui.painter().rect_filled(rect, 0.0, col);
+}
+
+/// Interaction results from a single custom-painted dock tab pill.
+pub struct TabPillResponse {
+    pub clicked: bool,
+    pub drag_started: bool,
+    pub dragging: bool,
+    pub close_clicked: bool,
+    pub response: egui::Response,
+}
+
+/// Fixed width for every dock tab pill so tab strips stay visually uniform.
+pub const TAB_FIXED_WIDTH: f32 = 196.0;
+
+/// Uniform height for docked tab strips, Welcome header bar, and detached window tab bars.
+pub const TAB_BAR_HEIGHT: f32 = 38.0;
+
+/// Split `rect` into `(header_rect, body_rect)` and paint the unified tab-bar surface
+/// fill and crisp 1px bottom border separator.
+pub fn paint_tab_bar_chrome(ui: &mut Ui, rect: Rect, palette: &ThemePalette) -> (Rect, Rect) {
+    let header_rect = Rect::from_min_max(
+        rect.min,
+        Pos2::new(rect.max.x, (rect.min.y + TAB_BAR_HEIGHT).min(rect.max.y)),
+    );
+    let body_rect = Rect::from_min_max(Pos2::new(rect.min.x, header_rect.max.y), rect.max);
+
+    ui.painter()
+        .rect_filled(header_rect, 0.0, palette.surface_bg());
+    ui.painter().line_segment(
+        [
+            Pos2::new(header_rect.min.x, header_rect.max.y - 0.5),
+            Pos2::new(header_rect.max.x, header_rect.max.y - 0.5),
+        ],
+        Stroke::new(1.0, palette.border()),
+    );
+    (header_rect, body_rect)
+}
+
+/// Truncate `text` with `"..."` if its rendered width exceeds `max_width`.
+fn truncate_text_to_width(
+    painter: &egui::Painter,
+    text: &str,
+    font_id: &egui::FontId,
+    max_width: f32,
+) -> (String, bool) {
+    let full = painter.layout_no_wrap(text.to_string(), font_id.clone(), Color32::WHITE);
+    if full.size().x <= max_width {
+        return (text.to_string(), false);
+    }
+    let ellipsis = "...";
+    let ellipsis_w = painter
+        .layout_no_wrap(ellipsis.to_string(), font_id.clone(), Color32::WHITE)
+        .size()
+        .x;
+    let budget = (max_width - ellipsis_w).max(0.0);
+    let mut out = String::new();
+    for ch in text.chars() {
+        let mut next = out.clone();
+        next.push(ch);
+        let w = painter
+            .layout_no_wrap(next.clone(), font_id.clone(), Color32::WHITE)
+            .size()
+            .x;
+        if w > budget {
+            break;
+        }
+        out = next;
+    }
+    out.push_str(ellipsis);
+    (out, true)
+}
+
+/// Paint a crisp, fixed-width, pixel-aligned tab pill with pointing-hand hover cursor
+/// (never text-select), centered status dot, `Mud Name > Character Name` with individual
+/// max-width ellipsis truncation, optional unread badge, and `×` close button.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_tab_pill(
+    ui: &mut Ui,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    label: &str,
+    dot: Option<Color32>,
+    unread: usize,
+    is_active: bool,
+    is_dragging: bool,
+    palette: &ThemePalette,
+) -> TabPillResponse {
+    let font_id = egui::FontId::proportional(13.0);
+    let fg = if is_active {
+        palette.terminal_fg()
+    } else {
+        palette.muted_fg()
+    };
+
+    let pad_x = 9.0f32;
+    let gap = 6.0f32;
+    let unread_galley = if unread > 0 && !is_active {
+        Some(ui.painter().layout_no_wrap(
+            unread.to_string(),
+            egui::FontId::proportional(11.0),
+            palette.terminal_fg(),
+        ))
+    } else {
+        None
+    };
+    let unread_w = unread_galley
+        .as_ref()
+        .map_or(0.0, |g| g.size().x + 10.0 + gap);
+    let close_size = 16.0f32;
+    let pill_h = 26.0f32;
+    let total_w = TAB_FIXED_WIDTH;
+
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(total_w, pill_h), Sense::hover());
+    let close_rect = Rect::from_center_size(
+        Pos2::new(rect.max.x - 6.0 - close_size * 0.5, rect.center().y),
+        Vec2::splat(close_size),
+    );
+    let body_rect = Rect::from_min_max(rect.min, Pos2::new(close_rect.min.x - 2.0, rect.max.y));
+
+    let body_resp = ui
+        .interact(
+            body_rect,
+            ui.scope_id().with((&id_salt, "body")),
+            Sense::click_and_drag(),
+        )
+        .on_hover_cursor(if is_dragging {
+            CursorIcon::Grabbing
+        } else {
+            CursorIcon::PointingHand
+        });
+    let close_resp = ui
+        .interact(
+            close_rect,
+            ui.scope_id().with((&id_salt, "close")),
+            Sense::click(),
+        )
+        .on_hover_cursor(CursorIcon::PointingHand);
+
+    let hovered = body_resp.hovered() || close_resp.hovered();
+    let fill = if is_active {
+        palette.elevated_bg()
+    } else if hovered {
+        Color32::from_rgb(34, 34, 40)
+    } else {
+        palette.panel_bg()
+    };
+    let stroke_col = if is_active {
+        palette.muted_fg()
+    } else if hovered {
+        Color32::from_rgb(82, 82, 92)
+    } else {
+        palette.border()
+    };
+
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(5), fill);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(5),
+        Stroke::new(1.0, stroke_col),
+        egui::StrokeKind::Inside,
+    );
+
+    let mut x = rect.min.x + pad_x;
+    let cy = rect.center().y;
+
+    if let Some(col) = dot {
+        painter.circle_filled(Pos2::new(x + 3.5, cy), 3.5, col);
+        x += 7.0 + gap;
+    }
+
+    let text_budget = (close_rect.min.x - x - unread_w - 4.0).max(24.0);
+    let was_truncated = if let Some((mud_part, char_part)) = label.split_once(" > ") {
+        let sep_galley =
+            painter.layout_no_wrap(" > ".to_string(), font_id.clone(), palette.muted_fg());
+        let sep_w = sep_galley.size().x;
+        let half_budget = ((text_budget - sep_w) * 0.5).max(16.0);
+
+        let (mud_str, mud_trunc) = truncate_text_to_width(painter, mud_part, &font_id, half_budget);
+        let (char_str, char_trunc) =
+            truncate_text_to_width(painter, char_part, &font_id, half_budget);
+
+        let mud_g = painter.layout_no_wrap(mud_str, font_id.clone(), fg);
+        let char_g = painter.layout_no_wrap(char_str, font_id.clone(), fg);
+
+        painter.galley(
+            Pos2::new(x, (cy - mud_g.size().y * 0.5).round()),
+            mud_g.clone(),
+            fg,
+        );
+        x += mud_g.size().x;
+
+        painter.galley(
+            Pos2::new(x, (cy - sep_galley.size().y * 0.5).round()),
+            sep_galley,
+            palette.muted_fg(),
+        );
+        x += sep_w;
+
+        painter.galley(
+            Pos2::new(x, (cy - char_g.size().y * 0.5).round()),
+            char_g,
+            fg,
+        );
+        mud_trunc || char_trunc
+    } else {
+        let (txt_str, trunc) = truncate_text_to_width(painter, label, &font_id, text_budget);
+        let galley = painter.layout_no_wrap(txt_str, font_id, fg);
+        painter.galley(
+            Pos2::new(x, (cy - galley.size().y * 0.5).round()),
+            galley,
+            fg,
+        );
+        trunc
+    };
+
+    if let Some(ug) = unread_galley {
+        let badge_w = ug.size().x + 10.0;
+        let badge_r = Rect::from_center_size(
+            Pos2::new(close_rect.min.x - 4.0 - badge_w * 0.5, cy),
+            Vec2::new(badge_w, 16.0),
+        );
+        painter.rect_filled(badge_r, CornerRadius::same(4), palette.surface_bg());
+        painter.rect_stroke(
+            badge_r,
+            CornerRadius::same(4),
+            Stroke::new(1.0, palette.border()),
+            egui::StrokeKind::Inside,
+        );
+        painter.galley(
+            Pos2::new(
+                badge_r.center().x - ug.size().x * 0.5,
+                (badge_r.center().y - ug.size().y * 0.5).round(),
+            ),
+            ug,
+            palette.terminal_fg(),
+        );
+    }
+
+    if close_resp.hovered() {
+        painter.rect_filled(close_rect, CornerRadius::same(3), Color32::from_rgb(60, 60, 68));
+    }
+    let x_col = if close_resp.hovered() {
+        palette.terminal_fg()
+    } else {
+        palette.muted_fg()
+    };
+    let c = close_rect.center();
+    let d = 3.5f32;
+    painter.line_segment(
+        [Pos2::new(c.x - d, c.y - d), Pos2::new(c.x + d, c.y + d)],
+        Stroke::new(1.3, x_col),
+    );
+    painter.line_segment(
+        [Pos2::new(c.x + d, c.y - d), Pos2::new(c.x - d, c.y + d)],
+        Stroke::new(1.3, x_col),
+    );
+
+    let body_resp = if was_truncated {
+        body_resp.on_hover_text(label)
+    } else {
+        body_resp
+    };
+
+    TabPillResponse {
+        clicked: body_resp.clicked(),
+        drag_started: body_resp.drag_started(),
+        dragging: body_resp.dragged(),
+        close_clicked: close_resp.clicked(),
+        response: body_resp,
+    }
 }

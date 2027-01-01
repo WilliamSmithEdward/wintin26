@@ -77,7 +77,7 @@ pub struct MudProfile {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LaunchSpec {
     pub session_name: String,
-    /// Human-readable tab/window title (e.g. `"Arctic -> Payne"` or `"Arctic"`).
+    /// Human-readable tab/window title (e.g. `"Arctic > Payne"` or `"Arctic"`).
     pub display_title: String,
     pub host: String,
     pub port: u16,
@@ -107,7 +107,7 @@ impl MudProfile {
         let (session_name, display_title) = match ch_opt {
             Some(ch) if !ch.name.trim().is_empty() => {
                 let ch_name = ch.name.trim();
-                (ch_name.to_string(), format!("{} -> {}", self.name, ch_name))
+                (ch_name.to_string(), format!("{} > {}", self.name, ch_name))
             }
             _ => (self.name.clone(), self.name.clone()),
         };
@@ -124,10 +124,21 @@ impl MudProfile {
     }
 }
 
+pub const CURRENT_SETTINGS_VERSION: u32 = 2;
+
+/// Shared file picker for WinTin script files (`.tin`, `.txt`, `.rc`, `.src`).
+pub fn pick_script_file() -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .add_filter("WinTin scripts", &["tin", "txt", "rc", "src"])
+        .pick_file()
+}
+
 /// Persisted GUI + engine user settings.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
+    #[serde(default)]
+    pub settings_version: u32,
     pub font_family: String,
     pub font_size: f32,
     pub line_height_mult: f32,
@@ -163,6 +174,7 @@ pub struct AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            settings_version: CURRENT_SETTINGS_VERSION,
             font_family: "Auto".to_string(),
             font_size: 15.0,
             line_height_mult: 1.24,
@@ -238,7 +250,16 @@ impl AppSettings {
         let Ok(content) = fs::read_to_string(path) else {
             return Self::default();
         };
-        serde_json::from_str(&content).unwrap_or_default()
+        let mut settings: Self = serde_json::from_str(&content).unwrap_or_default();
+        // Migrate pre-v2 configs that persisted the legacy 80-column hard wrap default.
+        if settings.settings_version < CURRENT_SETTINGS_VERSION {
+            if !settings.auto_wrap_viewport && settings.wrap_length == 80 {
+                settings.auto_wrap_viewport = true;
+                settings.wrap_length = 120;
+            }
+            settings.settings_version = CURRENT_SETTINGS_VERSION;
+        }
+        settings
     }
 
     pub fn save(&self) {

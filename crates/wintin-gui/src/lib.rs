@@ -13,3 +13,13 @@ pub mod terminal_view;
 pub mod theme;
 
 pub use app::WinTinApp;
+
+/// Custom WinTin26 application icon (64x64 RGBA) applied to the main window
+/// and every detached session window.
+pub fn app_icon() -> std::sync::Arc<egui::IconData> {
+    std::sync::Arc::new(egui::IconData {
+        rgba: include_bytes!("../assets/icon_64.rgba").to_vec(),
+        width: 64,
+        height: 64,
+    })
+}

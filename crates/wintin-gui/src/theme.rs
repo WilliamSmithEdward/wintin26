@@ -212,7 +212,7 @@ impl ThemePalette {
         v.menu_corner_radius = CornerRadius::same(6);
         v.window_stroke = Stroke::new(1.0, border);
         v.selection.bg_fill = Self::rgba(self.selection_bg);
-        v.selection.stroke = Stroke::new(1.0, Color32::from_rgb(104, 104, 114));
+        v.selection.stroke = Stroke::new(1.3, Color32::from_rgb(142, 146, 158));
         v.text_cursor.stroke = Stroke::new(1.5, fg);
         v.hyperlink_color = fg;
         v.interact_cursor = Some(CursorIcon::PointingHand);
@@ -312,6 +312,42 @@ pub fn surface_frame(palette: &ThemePalette, margin: Margin) -> egui::Frame {
         .inner_margin(margin)
 }
 
+pub fn panel_frame(palette: &ThemePalette, margin: Margin) -> egui::Frame {
+    egui::Frame::new()
+        .fill(palette.panel_bg())
+        .stroke(Stroke::new(1.0, palette.border()))
+        .inner_margin(margin)
+}
+
+pub fn terminal_frame(palette: &ThemePalette, margin: Margin, radius: u8) -> egui::Frame {
+    egui::Frame::new()
+        .fill(palette.terminal_bg())
+        .stroke(Stroke::new(1.0, palette.border()))
+        .corner_radius(CornerRadius::same(radius))
+        .inner_margin(margin)
+}
+
+pub fn input_box_frame(palette: &ThemePalette, focused: bool) -> egui::Frame {
+    let stroke = if focused {
+        Stroke::new(1.3, Color32::from_rgb(142, 146, 158))
+    } else {
+        Stroke::new(1.0, palette.border())
+    };
+    egui::Frame::new()
+        .fill(palette.terminal_bg())
+        .stroke(stroke)
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::symmetric(10, 7))
+}
+
+pub fn modal_frame(palette: &ThemePalette) -> egui::Frame {
+    egui::Frame::new()
+        .fill(palette.panel_bg())
+        .stroke(Stroke::new(1.0, palette.border()))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::same(16))
+}
+
 pub fn card_frame(palette: &ThemePalette) -> egui::Frame {
     egui::Frame::new()
         .fill(palette.panel_bg())
@@ -377,4 +413,27 @@ pub fn chip(ui: &mut Ui, text: &str, color: Color32, palette: &ThemePalette) {
         .show(ui, |ui| {
             ui.label(RichText::new(text).small().color(color));
         });
+}
+
+/// Unified horizontal selectable tab strip shared by the sidebar and inspector sub-tabs.
+pub fn tab_strip<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    current: &mut T,
+    items: &[(T, &str)],
+    palette: &ThemePalette,
+) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        for &(value, label) in items {
+            let active = *current == value;
+            let text = RichText::new(label).color(if active {
+                palette.terminal_fg()
+            } else {
+                palette.muted_fg()
+            });
+            if ui.selectable_label(active, text).clicked() {
+                *current = value;
+            }
+        }
+    });
 }
