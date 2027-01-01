@@ -112,6 +112,36 @@ impl ThemePalette {
         Self::rgb(self.border)
     }
 
+    /// Unified subtle hover fill for buttons, tabs, and icon controls.
+    pub fn hover_bg(&self) -> Color32 {
+        Color32::from_rgb(50, 50, 58)
+    }
+
+    /// Unified pressed/active fill for buttons and controls.
+    pub fn active_bg(&self) -> Color32 {
+        Color32::from_rgb(38, 38, 45)
+    }
+
+    /// Unified highlight border color for hover, active tabs, focused inputs, and dividers.
+    pub fn highlight_border(&self) -> Color32 {
+        Color32::from_rgb(92, 96, 108)
+    }
+
+    /// Dimmed modal backdrop color.
+    pub fn backdrop_fill(&self) -> Color32 {
+        Color32::from_black_alpha(150)
+    }
+
+    /// Translucent dock drop-zone preview tint.
+    pub fn drop_preview_fill(&self) -> Color32 {
+        Color32::from_rgba_unmultiplied(210, 214, 224, 28)
+    }
+
+    /// Translucent floating overlay background (drag ghost, 5-way compass plate).
+    pub fn floating_overlay_bg(&self) -> Color32 {
+        Color32::from_rgba_unmultiplied(28, 28, 34, 232)
+    }
+
     pub fn muted_fg(&self) -> Color32 {
         Self::rgb(self.muted_fg)
     }
@@ -200,7 +230,10 @@ impl ThemePalette {
         let border = self.border();
         let fg = self.terminal_fg();
         let muted = self.muted_fg();
-        let accent = self.accent();
+
+        let highlight = self.highlight_border();
+        let hover_bg = self.hover_bg();
+        let active_bg = self.active_bg();
 
         v.panel_fill = panel;
         v.window_fill = surface;
@@ -211,8 +244,8 @@ impl ThemePalette {
         v.window_corner_radius = CornerRadius::same(6);
         v.menu_corner_radius = CornerRadius::same(6);
         v.window_stroke = Stroke::new(1.0, border);
-        v.selection.bg_fill = Self::rgba(self.selection_bg);
-        v.selection.stroke = Stroke::new(2.0, Color32::from_rgb(96, 100, 112));
+        v.selection.bg_fill = hover_bg;
+        v.selection.stroke = Stroke::new(2.0, highlight);
         v.text_cursor.stroke = Stroke::new(1.5, fg);
         v.hyperlink_color = fg;
         v.interact_cursor = Some(CursorIcon::PointingHand);
@@ -231,19 +264,19 @@ impl ThemePalette {
         v.widgets.inactive.corner_radius = CornerRadius::same(5);
         v.widgets.inactive.expansion = 0.0;
 
-        v.widgets.hovered.bg_fill = Color32::from_rgb(50, 50, 57);
+        v.widgets.hovered.bg_fill = hover_bg;
         v.widgets.hovered.weak_bg_fill = elevated;
-        v.widgets.hovered.bg_stroke = Stroke::new(1.0, muted);
-        v.widgets.hovered.fg_stroke = Stroke::new(1.2, fg);
+        v.widgets.hovered.bg_stroke = Stroke::new(1.0, highlight);
+        v.widgets.hovered.fg_stroke = Stroke::new(1.0, highlight);
         v.widgets.hovered.corner_radius = CornerRadius::same(5);
-        v.widgets.hovered.expansion = 0.5;
+        v.widgets.hovered.expansion = 0.0;
 
-        v.widgets.active.bg_fill = Color32::from_rgb(64, 64, 72);
-        v.widgets.active.weak_bg_fill = Color32::from_rgb(56, 56, 64);
-        v.widgets.active.bg_stroke = Stroke::new(1.0, accent);
-        v.widgets.active.fg_stroke = Stroke::new(1.2, Color32::WHITE);
+        v.widgets.active.bg_fill = active_bg;
+        v.widgets.active.weak_bg_fill = active_bg;
+        v.widgets.active.bg_stroke = Stroke::new(1.0, highlight);
+        v.widgets.active.fg_stroke = Stroke::new(1.1, Color32::WHITE);
         v.widgets.active.corner_radius = CornerRadius::same(5);
-        v.widgets.active.expansion = -0.5;
+        v.widgets.active.expansion = 0.0;
 
         v.widgets.open.bg_fill = elevated;
         v.widgets.open.weak_bg_fill = elevated;
@@ -289,20 +322,28 @@ pub fn apply_style(ctx: &Context, palette: &ThemePalette, ui_scale: f32, termina
 // DRY UI Kit Helpers (single consistent charcoal control language)
 // ---------------------------------------------------------------------------
 
-pub fn primary_button<'a>(label: &str, palette: &ThemePalette) -> egui::Button<'a> {
-    egui::Button::new(
-        RichText::new(label)
-            .strong()
-            .color(palette.terminal_fg()),
-    )
-    .fill(Color32::from_rgb(52, 52, 60))
-    .stroke(Stroke::new(1.0, Color32::from_rgb(84, 84, 94)))
-    .corner_radius(CornerRadius::same(5))
+/// Standard button style (Style 1 of 2): dark matte charcoal with subtle hover glow,
+/// subtle click press, pointing-hand cursor, and zero size expansion.
+pub fn button<'a>(label: &str) -> egui::Button<'a> {
+    egui::Button::new(RichText::new(label).color(Color32::WHITE))
+        .corner_radius(CornerRadius::same(5))
 }
 
-pub fn secondary_button<'a>(label: &str, _palette: &ThemePalette) -> egui::Button<'a> {
-    // Inherits animated Visuals::widgets (inactive/hovered/active fill, border, expansion, cursor).
-    egui::Button::new(label).corner_radius(CornerRadius::same(5))
+/// Compact button style (Style 2 of 2): same charcoal hover/click treatment in compact form.
+pub fn compact_button<'a>(label: &str) -> egui::Button<'a> {
+    egui::Button::new(RichText::new(label).small().color(Color32::WHITE))
+        .small()
+        .corner_radius(CornerRadius::same(4))
+}
+
+/// Unified single-line text input with comfortable symmetric text padding.
+pub fn text_input<'a>(text: &'a mut String) -> egui::TextEdit<'a> {
+    egui::TextEdit::singleline(text).margin(Margin::symmetric(10, 6))
+}
+
+/// Unified multi-line text area with comfortable symmetric text padding.
+pub fn text_area<'a>(text: &'a mut String) -> egui::TextEdit<'a> {
+    egui::TextEdit::multiline(text).margin(Margin::symmetric(10, 7))
 }
 
 pub fn surface_frame(palette: &ThemePalette, margin: Margin) -> egui::Frame {
@@ -329,7 +370,7 @@ pub fn terminal_frame(palette: &ThemePalette, margin: Margin, radius: u8) -> egu
 
 pub fn input_box_frame(palette: &ThemePalette, focused: bool) -> egui::Frame {
     let stroke = if focused {
-        Stroke::new(2.0, Color32::from_rgb(96, 100, 112))
+        Stroke::new(2.0, palette.highlight_border())
     } else {
         Stroke::new(1.0, palette.border())
     };
@@ -359,8 +400,9 @@ pub fn card_frame(palette: &ThemePalette) -> egui::Frame {
 /// Vector-drawn `[| ]` sidebar toggle icon button matching modern charcoal toolbars.
 pub fn sidebar_toggle_button(ui: &mut Ui, active: bool, palette: &ThemePalette) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(28.0, 26.0), Sense::click());
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
     let bg = if resp.hovered() {
-        Color32::from_rgb(50, 50, 57)
+        palette.hover_bg()
     } else if active {
         palette.elevated_bg()
     } else {
@@ -371,7 +413,14 @@ pub fn sidebar_toggle_button(ui: &mut Ui, active: bool, palette: &ThemePalette) 
         ui.painter().rect_stroke(
             rect,
             CornerRadius::same(5),
-            Stroke::new(1.0, palette.border()),
+            Stroke::new(
+                1.0,
+                if resp.hovered() {
+                    palette.highlight_border()
+                } else {
+                    palette.border()
+                },
+            ),
             egui::StrokeKind::Inside,
         );
     }
@@ -413,27 +462,4 @@ pub fn chip(ui: &mut Ui, text: &str, color: Color32, palette: &ThemePalette) {
         .show(ui, |ui| {
             ui.label(RichText::new(text).small().color(color));
         });
-}
-
-/// Unified horizontal selectable tab strip shared by the sidebar and inspector sub-tabs.
-pub fn tab_strip<T: Copy + PartialEq>(
-    ui: &mut Ui,
-    current: &mut T,
-    items: &[(T, &str)],
-    palette: &ThemePalette,
-) {
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        for &(value, label) in items {
-            let active = *current == value;
-            let text = RichText::new(label).color(if active {
-                palette.terminal_fg()
-            } else {
-                palette.muted_fg()
-            });
-            if ui.selectable_label(active, text).clicked() {
-                *current = value;
-            }
-        }
-    });
 }

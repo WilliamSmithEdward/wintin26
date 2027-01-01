@@ -1,26 +1,13 @@
-//! Unified collapsible Left Sidebar (`Ctrl+B`) and centered Profiles Modal (`Ctrl+K`):
-//! - Profiles (`Global -> MUD -> Character` tree + one-click tab/window launch + modal editor)
-//! - Inspector (`Definitions`, `BPP`, `Debug & Map`, `Path`)
-//! - Session (toggles, script/log actions, pop-out, disconnect)
-//! - Settings (Display, Colors, MSP, Shortcuts, About)
+//! Collapsible Left Sidebar (`Ctrl+B`) and centered Profiles Modal (`Ctrl+K`):
+//! Pure `Global -> MUD -> Character` profile management and quick-launch.
 
-use crate::fonts::FONT_CHOICES;
-use crate::panels::{show_inspector_drawer, InspectorAction, InspectorState};
 use crate::storage::{
     pick_script_file, AppSettings, CharacterProfile, LaunchSpec, MudProfile, ScriptLayer,
 };
-use crate::theme::{modal_frame, primary_button, secondary_button, tab_strip, ThemePalette};
+use crate::theme::{
+    button, compact_button, modal_frame, text_area, text_input, ThemePalette,
+};
 use egui::{RichText, ScrollArea, Ui};
-use wintin_core::WinTinEngine;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum SidebarTab {
-    #[default]
-    Profiles,
-    Inspector,
-    Session,
-    Settings,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ProfileSelection {
@@ -32,82 +19,26 @@ pub enum ProfileSelection {
 
 #[derive(Debug, Clone, Default)]
 pub struct SidebarState {
-    pub tab: SidebarTab,
     pub profile_sel: ProfileSelection,
     pub show_profiles_modal: bool,
-    pub inspector: InspectorState,
 }
 
-/// Actions emitted from the sidebar or Profiles modal back to `WinTinApp`.
+/// Actions emitted from the Profiles sidebar or modal back to `WinTinApp`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SidebarAction {
     Launch(LaunchSpec),
     OpenProfilesModal(ProfileSelection),
-    RunCommand(String),
-    SettingsChanged { reload_fonts: bool },
-    ReadScript,
-    WriteDefinitions,
-    ToggleLog,
-    DetachActiveSession,
-    TestBell,
-    BrowseMspDir,
+    SettingsChanged,
 }
 
-/// Render the unified collapsible left sidebar.
+/// Render the collapsible left Profiles sidebar.
 pub fn show_sidebar(
     ui: &mut Ui,
-    engine: &mut WinTinEngine,
     settings: &mut AppSettings,
     state: &mut SidebarState,
     palette: &ThemePalette,
 ) -> Vec<SidebarAction> {
     let mut actions = Vec::new();
-
-    tab_strip(
-        ui,
-        &mut state.tab,
-        &[
-            (SidebarTab::Profiles, "Profiles"),
-            (SidebarTab::Inspector, "Inspect"),
-            (SidebarTab::Session, "Session"),
-            (SidebarTab::Settings, "Settings"),
-        ],
-        palette,
-    );
-    ui.separator();
-    ui.add_space(4.0);
-
-    match state.tab {
-        SidebarTab::Profiles => show_profiles_sidebar(ui, settings, state, palette, &mut actions),
-        SidebarTab::Inspector => {
-            for act in show_inspector_drawer(ui, engine, &mut state.inspector, palette) {
-                match act {
-                    InspectorAction::RunCommand(cmd) => {
-                        actions.push(SidebarAction::RunCommand(cmd));
-                    }
-                    InspectorAction::CloseDrawer => {
-                        settings.show_sidebar = false;
-                        actions.push(SidebarAction::SettingsChanged {
-                            reload_fonts: false,
-                        });
-                    }
-                }
-            }
-        }
-        SidebarTab::Session => show_session_sidebar(ui, engine, settings, palette, &mut actions),
-        SidebarTab::Settings => show_settings_sidebar(ui, settings, palette, &mut actions),
-    }
-
-    actions
-}
-
-fn show_profiles_sidebar(
-    ui: &mut Ui,
-    settings: &mut AppSettings,
-    state: &mut SidebarState,
-    palette: &ThemePalette,
-    actions: &mut Vec<SidebarAction>,
-) {
     show_profiles_tree(
         ui,
         "sidebar_profiles_tree",
@@ -116,8 +47,9 @@ fn show_profiles_sidebar(
         palette,
         true,
         true,
-        actions,
+        &mut actions,
     );
+    actions
 }
 
 /// Shared DRY `Global -> MUD -> Character` profile tree used by both the left sidebar
@@ -128,7 +60,7 @@ fn show_profiles_tree(
     id_salt: &str,
     settings: &mut AppSettings,
     state: &mut SidebarState,
-    palette: &ThemePalette,
+    _palette: &ThemePalette,
     show_launch_buttons: bool,
     open_modal_on_click: bool,
     actions: &mut Vec<SidebarAction>,
@@ -136,7 +68,7 @@ fn show_profiles_tree(
     let mut changed = false;
 
     ui.horizontal(|ui| {
-        if ui.add(secondary_button("+ MUD", palette)).clicked() {
+        if ui.add(button("+ MUD")).clicked() {
             settings.profiles.push(MudProfile {
                 name: format!("MUD {}", settings.profiles.len() + 1),
                 host: String::new(),
@@ -156,10 +88,7 @@ fn show_profiles_tree(
             ProfileSelection::Global => None,
         };
         if ui
-            .add_enabled(
-                selected_mud.is_some(),
-                secondary_button("+ Character", palette),
-            )
+            .add_enabled(selected_mud.is_some(), button("+ Character"))
             .clicked()
         {
             if let Some(m) = selected_mud.filter(|&i| i < settings.profiles.len()) {
@@ -195,6 +124,7 @@ fn show_profiles_tree(
             }
             ui.separator();
 
+            let mut add_char_for_mud: Option<usize> = None;
             for (m_idx, mud) in settings.profiles.iter().enumerate() {
                 let mud_sel = state.profile_sel == ProfileSelection::Mud(m_idx);
                 ui.horizontal(|ui| {
@@ -210,7 +140,18 @@ fn show_profiles_tree(
                         }
                     }
                     if show_launch_buttons {
-                        show_launch_pair_small(ui, mud, &settings.global, None, actions);
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                if ui
+                                    .add(compact_button("+"))
+                                    .on_hover_text("Add character")
+                                    .clicked()
+                                {
+                                    add_char_for_mud = Some(m_idx);
+                                }
+                            },
+                        );
                     }
                 });
 
@@ -227,344 +168,30 @@ fn show_profiles_tree(
                             }
                         }
                         if show_launch_buttons {
-                            show_launch_pair_small(
-                                ui,
-                                mud,
-                                &settings.global,
-                                Some(c_idx),
-                                actions,
-                            );
+                            show_launch_pair_small(ui, mud, &settings.global, c_idx, actions);
                         }
                     });
                 }
                 ui.add_space(4.0);
             }
+
+            if let Some(m_idx) = add_char_for_mud {
+                let chars = &mut settings.profiles[m_idx].characters;
+                chars.push(CharacterProfile {
+                    name: format!("Char{}", chars.len() + 1),
+                    layer: ScriptLayer::default(),
+                });
+                let sel = ProfileSelection::Character(m_idx, chars.len() - 1);
+                state.profile_sel = sel;
+                if open_modal_on_click {
+                    actions.push(SidebarAction::OpenProfilesModal(sel));
+                }
+                changed = true;
+            }
         });
 
     if changed {
-        actions.push(SidebarAction::SettingsChanged {
-            reload_fonts: false,
-        });
-    }
-}
-
-fn show_session_sidebar(
-    ui: &mut Ui,
-    engine: &WinTinEngine,
-    settings: &mut AppSettings,
-    palette: &ThemePalette,
-    actions: &mut Vec<SidebarAction>,
-) {
-    ScrollArea::vertical()
-        .id_salt("sidebar_session_scroll")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            let has_session = engine.active_session.is_some();
-
-            ui.label(RichText::new("Files").small().color(palette.muted_fg()));
-            ui.horizontal_wrapped(|ui| {
-                if ui.add(secondary_button("Read Script", palette)).clicked() {
-                    actions.push(SidebarAction::ReadScript);
-                }
-                if ui.add(secondary_button("Write Defs", palette)).clicked() {
-                    actions.push(SidebarAction::WriteDefinitions);
-                }
-                let log_lbl = if engine.active_session().is_some_and(|s| s.logfile.is_some()) {
-                    "Stop Log"
-                } else {
-                    "Start Log"
-                };
-                if ui
-                    .add_enabled(has_session, secondary_button(log_lbl, palette))
-                    .clicked()
-                {
-                    actions.push(SidebarAction::ToggleLog);
-                }
-            });
-
-            if has_session {
-                ui.add_space(8.0);
-                ui.label(RichText::new("Window").small().color(palette.muted_fg()));
-                ui.horizontal_wrapped(|ui| {
-                    if ui.add(secondary_button("Pop Out", palette)).clicked() {
-                        actions.push(SidebarAction::DetachActiveSession);
-                    }
-                    if ui.add(secondary_button("Disconnect", palette)).clicked() {
-                        actions.push(SidebarAction::RunCommand("#zap".to_string()));
-                    }
-                });
-            }
-
-            ui.add_space(10.0);
-            ui.separator();
-            ui.add_space(6.0);
-            ui.label(RichText::new("Modes").small().color(palette.muted_fg()));
-
-            let mut sw = engine.config.speedwalk;
-            if ui.checkbox(&mut sw, "Speedwalk").changed() {
-                actions.push(SidebarAction::RunCommand("#speedwalk".to_string()));
-            }
-            let mut ec = engine.config.echo;
-            if ui.checkbox(&mut ec, "Echo Debug").changed() {
-                actions.push(SidebarAction::RunCommand("#echo".to_string()));
-            }
-            let mut ps = engine.config.presub;
-            if ui.checkbox(&mut ps, "Pre-Sub Actions").changed() {
-                actions.push(SidebarAction::RunCommand("#presub".to_string()));
-            }
-            let mut ts = engine.config.togglesubs;
-            if ui.checkbox(&mut ts, "Ignore Substitutes").changed() {
-                actions.push(SidebarAction::RunCommand("#togglesubs".to_string()));
-            }
-            let mut vb = engine.config.verbatim;
-            if ui.checkbox(&mut vb, "Verbatim").changed() {
-                actions.push(SidebarAction::RunCommand("#verbatim".to_string()));
-            }
-            let mut sp = engine.splitting;
-            if ui.checkbox(&mut sp, "Split Input").changed() {
-                actions.push(SidebarAction::RunCommand(if sp {
-                    "#split".to_string()
-                } else {
-                    "#unsplit".to_string()
-                }));
-            }
-            if ui
-                .checkbox(&mut settings.raw_ansi_mode, "Raw ANSI")
-                .changed()
-            {
-                actions.push(SidebarAction::SettingsChanged {
-                    reload_fonts: false,
-                });
-            }
-
-            if let Some((mut ign, mut tick)) = engine
-                .active_session()
-                .map(|s| (s.ignore, s.tickstatus))
-            {
-                ui.add_space(4.0);
-                if ui.checkbox(&mut ign, "Ignore Actions").changed() {
-                    actions.push(SidebarAction::RunCommand("#ignore".to_string()));
-                }
-                if ui.checkbox(&mut tick, "Ticker").changed() {
-                    actions.push(SidebarAction::RunCommand(if tick {
-                        "#tickon".to_string()
-                    } else {
-                        "#tickoff".to_string()
-                    }));
-                }
-            }
-        });
-}
-
-fn show_settings_sidebar(
-    ui: &mut Ui,
-    settings: &mut AppSettings,
-    palette: &ThemePalette,
-    actions: &mut Vec<SidebarAction>,
-) {
-    let mut changed = false;
-    let mut reload_fonts = false;
-
-    ScrollArea::vertical()
-        .id_salt("sidebar_settings_scroll")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            ui.label(RichText::new("Display").strong());
-            ui.add_space(4.0);
-
-            egui::Grid::new("sidebar_display_grid")
-                .num_columns(2)
-                .spacing([10.0, 8.0])
-                .show(ui, |ui| {
-                    let lbl_font = ui.label("Font");
-                    let combo_resp = egui::ComboBox::from_id_salt("font_family_combo")
-                        .selected_text(&settings.font_family)
-                        .width(150.0)
-                        .show_ui(ui, |ui| {
-                            for &choice in FONT_CHOICES {
-                                if ui
-                                    .selectable_value(
-                                        &mut settings.font_family,
-                                        choice.to_string(),
-                                        choice,
-                                    )
-                                    .changed()
-                                {
-                                    changed = true;
-                                    reload_fonts = true;
-                                }
-                            }
-                        });
-                    combo_resp.response.labelled_by(lbl_font.id);
-                    ui.end_row();
-
-                    if labeled_slider(ui, "Font Size", &mut settings.font_size, 11.0..=26.0, 0.5) {
-                        changed = true;
-                    }
-                    if labeled_slider(
-                        ui,
-                        "Line Height",
-                        &mut settings.line_height_mult,
-                        1.05..=1.55,
-                        0.02,
-                    ) {
-                        changed = true;
-                    }
-                    if labeled_slider(ui, "UI Scale", &mut settings.ui_scale, 0.85..=1.5, 0.05) {
-                        changed = true;
-                    }
-
-                    let lbl_wrap = ui.label("Wrap");
-                    ui.horizontal(|ui| {
-                        if ui
-                            .checkbox(&mut settings.auto_wrap_viewport, "Auto")
-                            .changed()
-                        {
-                            changed = true;
-                        }
-                        if ui
-                            .add_enabled(
-                                !settings.auto_wrap_viewport,
-                                egui::DragValue::new(&mut settings.wrap_length)
-                                    .range(10..=1000)
-                                    .speed(1),
-                            )
-                            .labelled_by(lbl_wrap.id)
-                            .changed()
-                        {
-                            changed = true;
-                        }
-                    });
-                    ui.end_row();
-
-                    let lbl_scroll = ui.label("Scrollback");
-                    if ui
-                        .add(
-                            egui::DragValue::new(&mut settings.max_scrollback_lines)
-                                .range(1_000..=200_000)
-                                .speed(1000),
-                        )
-                        .labelled_by(lbl_scroll.id)
-                        .changed()
-                    {
-                        changed = true;
-                    }
-                    ui.end_row();
-                });
-
-            ui.add_space(10.0);
-            ui.separator();
-            ui.add_space(6.0);
-
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Colors").strong());
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("Reset").clicked() {
-                        settings.custom_fg = None;
-                        settings.custom_bg = None;
-                        settings.custom_ansi_normal = None;
-                        settings.custom_ansi_bright = None;
-                        changed = true;
-                    }
-                });
-            });
-            ui.add_space(4.0);
-
-            let mut fg = settings.custom_fg.unwrap_or(palette.terminal_fg);
-            let mut bg = settings.custom_bg.unwrap_or(palette.terminal_bg);
-            ui.horizontal(|ui| {
-                ui.label("Text");
-                if ui.color_edit_button_srgb(&mut fg).changed() {
-                    settings.custom_fg = Some(fg);
-                    changed = true;
-                }
-                ui.add_space(10.0);
-                ui.label("Bg");
-                if ui.color_edit_button_srgb(&mut bg).changed() {
-                    settings.custom_bg = Some(bg);
-                    changed = true;
-                }
-            });
-            ui.add_space(6.0);
-
-            let mut norm = settings.custom_ansi_normal.unwrap_or(palette.ansi_normal);
-            let mut bright = settings.custom_ansi_bright.unwrap_or(palette.ansi_bright);
-            let names = ["Blk", "Red", "Grn", "Yel", "Blu", "Mag", "Cyn", "Wht"];
-            egui::Grid::new("sidebar_ansi_grid")
-                .num_columns(4)
-                .spacing([8.0, 6.0])
-                .show(ui, |ui| {
-                    for i in 0..8 {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(names[i]).small());
-                            if ui.color_edit_button_srgb(&mut norm[i]).changed() {
-                                settings.custom_ansi_normal = Some(norm);
-                                changed = true;
-                            }
-                            if ui.color_edit_button_srgb(&mut bright[i]).changed() {
-                                settings.custom_ansi_bright = Some(bright);
-                                changed = true;
-                            }
-                        });
-                        if i % 4 == 3 {
-                            ui.end_row();
-                        }
-                    }
-                });
-
-            ui.add_space(10.0);
-            ui.separator();
-            ui.add_space(6.0);
-
-            ui.label(RichText::new("MSP Sound").strong());
-            if ui.checkbox(&mut settings.msp_active, "Enable MSP").changed() {
-                changed = true;
-            }
-            let mut allow_tells = !settings.msp_require_newline;
-            if ui
-                .checkbox(&mut allow_tells, "Allow in tells/emotes")
-                .changed()
-            {
-                settings.msp_require_newline = !allow_tells;
-                changed = true;
-            }
-            if ui.checkbox(&mut settings.msp_echo, "MSP debug").changed() {
-                changed = true;
-            }
-            ui.horizontal(|ui| {
-                if ui
-                    .add(
-                        egui::TextEdit::singleline(&mut settings.msp_dir)
-                            .id(egui::Id::unique("msp_dir_input"))
-                            .desired_width(155.0)
-                            .hint_text("Sound folder"),
-                    )
-                    .changed()
-                {
-                    changed = true;
-                }
-                if ui.small_button("...").clicked() {
-                    actions.push(SidebarAction::BrowseMspDir);
-                }
-                if ui.small_button("Bell").clicked() {
-                    actions.push(SidebarAction::TestBell);
-                }
-            });
-
-            ui.add_space(10.0);
-            ui.separator();
-            ui.add_space(6.0);
-
-            ui.label(RichText::new("About").strong());
-            ui.label(
-                RichText::new("WinTin26 - Rust port of WinTin 95 (William Lees, http://wintin.org/) and TinTin++ (public domain). Personal, non-commercial use.")
-                    .small()
-                    .color(palette.muted_fg()),
-            );
-        });
-
-    if changed {
-        actions.push(SidebarAction::SettingsChanged { reload_fonts });
+        actions.push(SidebarAction::SettingsChanged);
     }
 }
 
@@ -592,30 +219,68 @@ pub fn show_profiles_modal(
         .fixed_pos(screen.min)
         .show(ctx, |ui| {
             let resp = ui.allocate_exact_size(screen.size(), egui::Sense::click());
-            ui.painter()
-                .rect_filled(screen, 0.0, egui::Color32::from_black_alpha(150));
+            ui.painter().rect_filled(screen, 0.0, palette.backdrop_fill());
             if resp.1.clicked() {
                 state.show_profiles_modal = false;
             }
         });
 
-    let mut open = state.show_profiles_modal;
     let mut close_clicked = false;
     let mut changed = false;
 
     let modal_w = (screen.width() - 48.0).clamp(480.0, 760.0);
-    let modal_h = (screen.height() - 64.0).clamp(360.0, 520.0);
+    let modal_h = (screen.height() - 64.0).clamp(380.0, 540.0);
 
     egui::Window::new("Profiles")
         .id(egui::Id::unique("wintin_profiles_modal"))
         .order(egui::Order::Foreground)
-        .open(&mut open)
+        .title_bar(false)
         .collapsible(false)
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
         .fixed_size(egui::Vec2::new(modal_w, modal_h))
         .frame(modal_frame(palette))
         .show(ctx, |ui| {
+            // Custom modal header with pointing-hand `×` close button.
+            ui.horizontal(|ui| {
+                ui.heading("Profiles");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let (x_rect, x_resp) =
+                        ui.allocate_exact_size(egui::Vec2::splat(26.0), egui::Sense::click());
+                    let x_resp = x_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if x_resp.hovered() {
+                        ui.painter().rect_filled(
+                            x_rect,
+                            egui::CornerRadius::same(4),
+                            palette.hover_bg(),
+                        );
+                    }
+                    let c = x_rect.center();
+                    let d = 5.0f32;
+                    let stroke = egui::Stroke::new(
+                        1.5,
+                        if x_resp.hovered() {
+                            palette.terminal_fg()
+                        } else {
+                            palette.muted_fg()
+                        },
+                    );
+                    ui.painter().line_segment(
+                        [egui::Pos2::new(c.x - d, c.y - d), egui::Pos2::new(c.x + d, c.y + d)],
+                        stroke,
+                    );
+                    ui.painter().line_segment(
+                        [egui::Pos2::new(c.x + d, c.y - d), egui::Pos2::new(c.x - d, c.y + d)],
+                        stroke,
+                    );
+                    if x_resp.clicked() {
+                        close_clicked = true;
+                    }
+                });
+            });
+            ui.separator();
+            ui.add_space(6.0);
+
             let body_h = (ui.available_height() - 42.0).max(200.0);
             ui.horizontal_top(|ui| {
                 // Left column: Global -> MUD -> Character tree
@@ -664,7 +329,7 @@ pub fn show_profiles_modal(
             ui.separator();
             ui.add_space(4.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.add(secondary_button("Close", palette)).clicked() {
+                if ui.add(button("Close")).clicked() {
                     close_clicked = true;
                 }
             });
@@ -673,14 +338,12 @@ pub fn show_profiles_modal(
     let launched = actions
         .iter()
         .any(|a| matches!(a, SidebarAction::Launch(_)));
-    if !open || close_clicked || launched {
+    if close_clicked || launched {
         state.show_profiles_modal = false;
     }
 
     if changed {
-        actions.push(SidebarAction::SettingsChanged {
-            reload_fonts: false,
-        });
+        actions.push(SidebarAction::SettingsChanged);
     }
     actions
 }
@@ -698,10 +361,7 @@ fn show_profile_editor_body(
             ui.horizontal(|ui| {
                 ui.heading("Global Scripts");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .add(secondary_button("Reset Defaults", palette))
-                        .clicked()
-                    {
+                    if ui.add(button("Reset Defaults")).clicked() {
                         settings.global = ScriptLayer::default_global();
                         *changed = true;
                     }
@@ -718,19 +378,18 @@ fn show_profile_editor_body(
                 "Script",
                 "Commands",
                 &mut settings.global,
-                10,
+                8,
                 palette,
             ) {
                 *changed = true;
             }
         }
         ProfileSelection::Mud(m_idx) if m_idx < settings.profiles.len() => {
-            let global_ref = &settings.global;
             let mud = &mut settings.profiles[m_idx];
 
             ui.heading(&mud.name);
             ui.label(RichText::new("Inherits: Global").color(palette.muted_fg()));
-            ui.add_space(10.0);
+            ui.add_space(8.0);
 
             egui::Grid::new("mud_tab_editor_grid")
                 .num_columns(2)
@@ -739,7 +398,7 @@ fn show_profile_editor_body(
                     let lbl_n = ui.label("Name");
                     if ui
                         .add(
-                            egui::TextEdit::singleline(&mut mud.name)
+                            text_input(&mut mud.name)
                                 .id(egui::Id::unique(("prof_mud_name", m_idx)))
                                 .desired_width(280.0),
                         )
@@ -753,7 +412,7 @@ fn show_profile_editor_body(
                     let lbl_h = ui.label("Host");
                     if ui
                         .add(
-                            egui::TextEdit::singleline(&mut mud.host)
+                            text_input(&mut mud.host)
                                 .id(egui::Id::unique(("prof_mud_host", m_idx)))
                                 .desired_width(280.0),
                         )
@@ -777,23 +436,40 @@ fn show_profile_editor_body(
                     ui.end_row();
                 });
 
-            ui.add_space(10.0);
+            ui.add_space(8.0);
             if show_script_layer_editor(
                 ui,
                 &format!("mud_layer_{m_idx}"),
                 "Script",
                 "Commands",
                 &mut mud.layer,
-                7,
+                5,
                 palette,
             ) {
                 *changed = true;
             }
 
-            ui.add_space(12.0);
-            let delete_mud = show_profile_action_row(ui, mud, global_ref, None, palette, actions);
+            ui.add_space(10.0);
+            let mut add_char = false;
+            let mut delete_mud = false;
+            ui.horizontal(|ui| {
+                if ui.add(button("+ Add Character")).clicked() {
+                    add_char = true;
+                }
+                if ui.add(button("Delete MUD")).clicked() {
+                    delete_mud = true;
+                }
+            });
 
-            if delete_mud {
+            if add_char {
+                let chars = &mut settings.profiles[m_idx].characters;
+                chars.push(CharacterProfile {
+                    name: format!("Char{}", chars.len() + 1),
+                    layer: ScriptLayer::default(),
+                });
+                state.profile_sel = ProfileSelection::Character(m_idx, chars.len() - 1);
+                *changed = true;
+            } else if delete_mud {
                 settings.profiles.remove(m_idx);
                 state.profile_sel = if settings.profiles.is_empty() {
                     ProfileSelection::Global
@@ -826,7 +502,7 @@ fn show_profile_editor_body(
                     let lbl_cn = ui.label("Name");
                     if ui
                         .add(
-                            egui::TextEdit::singleline(&mut ch.name)
+                            text_input(&mut ch.name)
                                 .id(egui::Id::unique(("prof_char_name", m_idx, c_idx)))
                                 .desired_width(280.0),
                         )
@@ -838,23 +514,23 @@ fn show_profile_editor_body(
                     ui.end_row();
                 });
 
-            ui.add_space(10.0);
+            ui.add_space(8.0);
             if show_script_layer_editor(
                 ui,
                 &format!("char_layer_{m_idx}_{c_idx}"),
                 "Script",
                 "Commands",
                 &mut ch.layer,
-                8,
+                6,
                 palette,
             ) {
                 *changed = true;
             }
 
-            ui.add_space(12.0);
+            ui.add_space(10.0);
             let mud = &settings.profiles[m_idx];
             let delete_char =
-                show_profile_action_row(ui, mud, &settings.global, Some(c_idx), palette, actions);
+                show_profile_action_row(ui, mud, &settings.global, c_idx, palette, actions);
 
             if delete_char {
                 settings.profiles[m_idx].characters.remove(c_idx);
@@ -883,7 +559,7 @@ fn show_script_layer_editor(
         let lbl_s = ui.label(RichText::new(script_label).color(palette.muted_fg()));
         if ui
             .add(
-                egui::TextEdit::singleline(&mut layer.script_file)
+                text_input(&mut layer.script_file)
                     .id(egui::Id::unique((id_salt, "script")))
                     .desired_width(280.0)
                     .hint_text("optional .tin"),
@@ -893,7 +569,7 @@ fn show_script_layer_editor(
         {
             changed = true;
         }
-        if ui.add(secondary_button("...", palette)).clicked() {
+        if ui.add(button("...")).clicked() {
             if let Some(path) = pick_script_file() {
                 layer.script_file = path.to_string_lossy().to_string();
                 changed = true;
@@ -904,7 +580,7 @@ fn show_script_layer_editor(
     let lbl_c = ui.label(RichText::new(commands_label).color(palette.muted_fg()));
     if ui
         .add(
-            egui::TextEdit::multiline(&mut layer.commands)
+            text_area(&mut layer.commands)
                 .id(egui::Id::unique((id_salt, "cmds")))
                 .desired_width(f32::INFINITY)
                 .desired_rows(rows)
@@ -918,81 +594,60 @@ fn show_script_layer_editor(
     changed
 }
 
-fn labeled_slider(
-    ui: &mut Ui,
-    label: &str,
-    value: &mut f32,
-    range: std::ops::RangeInclusive<f32>,
-    step: f64,
-) -> bool {
-    let lbl = ui.label(label);
-    let resp = ui
-        .add(egui::Slider::new(value, range).step_by(step).show_value(false))
-        .labelled_by(lbl.id);
-    ui.end_row();
-    resp.changed()
-}
-
-/// Shared compact `Go` / `Win` launch buttons for MUD and Character rows in the sidebar.
+/// Compact `Go` / `Win` launch buttons for Character rows in the sidebar.
 fn show_launch_pair_small(
     ui: &mut Ui,
     mud: &MudProfile,
     global: &ScriptLayer,
-    char_idx: Option<usize>,
+    char_idx: usize,
     actions: &mut Vec<SidebarAction>,
 ) {
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
         let can_launch = !mud.host.trim().is_empty();
         if ui
-            .add_enabled(can_launch, egui::Button::new("Win").small())
+            .add_enabled(can_launch, compact_button("Win"))
             .on_hover_text("Open in new window")
             .clicked()
         {
             actions.push(SidebarAction::Launch(
-                mud.resolve_launch(global, char_idx, true),
+                mud.resolve_launch(global, Some(char_idx), true),
             ));
         }
         if ui
-            .add_enabled(can_launch, egui::Button::new("Go").small())
+            .add_enabled(can_launch, compact_button("Go"))
             .on_hover_text("Connect in tab")
             .clicked()
         {
             actions.push(SidebarAction::Launch(
-                mud.resolve_launch(global, char_idx, false),
+                mud.resolve_launch(global, Some(char_idx), false),
             ));
         }
     });
 }
 
-/// Shared `Connect` / `New Window` / `Delete` action row for MUD and Character editors.
+/// `Connect` / `New Window` / `Delete` action row for Character editors.
 fn show_profile_action_row(
     ui: &mut Ui,
     mud: &MudProfile,
     global: &ScriptLayer,
-    char_idx: Option<usize>,
-    palette: &ThemePalette,
+    char_idx: usize,
+    _palette: &ThemePalette,
     actions: &mut Vec<SidebarAction>,
 ) -> bool {
     let mut delete_clicked = false;
     ui.horizontal(|ui| {
         let can_launch = !mud.host.trim().is_empty();
-        if ui
-            .add_enabled(can_launch, primary_button("Connect", palette))
-            .clicked()
-        {
+        if ui.add_enabled(can_launch, button("Connect")).clicked() {
             actions.push(SidebarAction::Launch(
-                mud.resolve_launch(global, char_idx, false),
+                mud.resolve_launch(global, Some(char_idx), false),
             ));
         }
-        if ui
-            .add_enabled(can_launch, secondary_button("New Window", palette))
-            .clicked()
-        {
+        if ui.add_enabled(can_launch, button("New Window")).clicked() {
             actions.push(SidebarAction::Launch(
-                mud.resolve_launch(global, char_idx, true),
+                mud.resolve_launch(global, Some(char_idx), true),
             ));
         }
-        if ui.add(secondary_button("Delete", palette)).clicked() {
+        if ui.add(button("Delete")).clicked() {
             delete_clicked = true;
         }
     });

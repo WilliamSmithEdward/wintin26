@@ -8,19 +8,19 @@
 
 use crate::dock::{
     draw_tab_pill, handle_splitter, paint_five_way_compass, paint_tab_bar_chrome, DockNode,
-    DockState, DropZone, SplitDir, TabId, TAB_BAR_HEIGHT,
+    DockState, DropZone, SplitDir, TabId,
 };
 use crate::fonts::configure_fonts;
 use crate::input_bar::{show_input_bar, InputBarAction, InputBarState};
 use crate::sidebar::{
-    show_profiles_modal, show_sidebar, ProfileSelection, SidebarAction, SidebarState, SidebarTab,
+    show_profiles_modal, show_sidebar, ProfileSelection, SidebarAction, SidebarState,
 };
 use crate::sound::SoundPlayer;
-use crate::storage::{pick_script_file, AppSettings, LaunchSpec};
+use crate::storage::{AppSettings, LaunchSpec};
 use crate::terminal_view::{show_terminal_viewport, TerminalAction, TerminalViewState};
 use crate::theme::{
-    apply_style, panel_frame, primary_button, sidebar_toggle_button, surface_frame,
-    terminal_frame, ThemePalette,
+    apply_style, button, compact_button, panel_frame, sidebar_toggle_button, terminal_frame,
+    ThemePalette,
 };
 use egui::{
     Color32, Context, CornerRadius, Id, Key, Margin, Modifiers, Pos2, Rect, RichText, Sense,
@@ -36,8 +36,8 @@ use wintin_core::{EngineEvent, ScreenBuffer, WinTinEngine, WIN_INPUT, WIN_MAIN};
 /// Maximum plain-text lines exposed via each session's UIA `Terminal output` node.
 const UIA_TRANSCRIPT_TAIL_LINES: usize = 80;
 
-/// Uniform height for the bottom command input bar (symmetric padding, zero border clipping).
-const INPUT_BAR_HEIGHT: f32 = 54.0;
+/// Uniform height for the bottom command input bar (8px equidistant margin on all 4 sides).
+const INPUT_BAR_HEIGHT: f32 = 50.0;
 
 #[derive(Debug, Clone, Default)]
 struct UiaSessionCache {
@@ -68,6 +68,7 @@ pub struct WinTinApp {
     session_uia_cache: HashMap<u64, UiaSessionCache>,
     pub detached_sessions: BTreeSet<u64>,
     pub detached_positions: HashMap<u64, Pos2>,
+    pub detached_outer_rects: HashMap<u64, Rect>,
     pub detached_drag: Option<(u64, Pos2)>,
     pub detached_drop_target: Option<(u64, DropZone)>,
     pub main_inner_rect: Option<Rect>,
@@ -154,6 +155,7 @@ impl WinTinApp {
             session_uia_cache: HashMap::new(),
             detached_sessions: BTreeSet::new(),
             detached_positions: HashMap::new(),
+            detached_outer_rects: HashMap::new(),
             detached_drag: None,
             detached_drop_target: None,
             main_inner_rect: None,
@@ -408,11 +410,7 @@ impl WinTinApp {
                 EngineEvent::QuitRequested => {
                     self.quit_requested = true;
                 }
-                EngineEvent::ShowSmartClient => {
-                    self.settings.show_sidebar = true;
-                    self.sidebar.tab = SidebarTab::Inspector;
-                    self.sidebar.inspector.tab = crate::panels::InspectorTab::SmartClient;
-                }
+                EngineEvent::ShowSmartClient => {}
             }
         }
     }
@@ -537,7 +535,7 @@ impl WinTinApp {
                                 .color(self.palette.muted_fg()),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("Unsplit").clicked() {
+                            if ui.add(compact_button("Unsplit")).clicked() {
                                 self.engine.submit_input("#unsplit");
                                 self.process_engine_events();
                             }
@@ -560,24 +558,22 @@ impl WinTinApp {
                 });
         }
 
-        // 3. Collapsible Left Sidebar (`Ctrl+B`): Profiles, Inspector, Session, Settings
+        // 2. Collapsible Left Profiles Sidebar (`Ctrl+B`): fixed user-controlled width
         if self.settings.show_sidebar {
-            let max_w = (ui.available_width() * 0.42).max(280.0);
             egui::Panel::left("wintin_sidebar")
                 .resizable(true)
-                .default_size(310.0)
-                .min_size(260.0)
-                .max_size(max_w)
+                .default_size(240.0)
+                .min_size(210.0)
+                .max_size(380.0)
                 .frame(panel_frame(&self.palette, Margin::same(10)))
                 .show(ui, |ui| {
                     let actions = show_sidebar(
                         ui,
-                        &mut self.engine,
                         &mut self.settings,
                         &mut self.sidebar,
                         &self.palette,
                     );
-                    self.handle_sidebar_actions(&ctx, actions);
+                    self.handle_sidebar_actions(actions);
                 });
         }
 
@@ -600,7 +596,7 @@ impl WinTinApp {
                             ui.painter().rect_filled(
                                 area.shrink(6.0),
                                 CornerRadius::same(8),
-                                Color32::from_rgba_unmultiplied(200, 204, 214, 28),
+                                self.palette.drop_preview_fill(),
                             );
                             ui.painter().rect_stroke(
                                 area.shrink(6.0),
@@ -642,10 +638,12 @@ impl WinTinApp {
                     } else if !ui.input(|i| i.pointer.primary_down()) {
                         // Tear off a session tab into a detached OS window when dropped outside the main window.
                         if let Some((_src, TabId::Session(ses_id))) = self.dock.dragging_tab.take() {
-                            let pointer = ui.input(|i| i.pointer.latest_pos());
-                            let outside = pointer.is_none_or(|p| !ctx.content_rect().contains(p));
+                            let hover = ui.input(|i| i.pointer.hover_pos());
+                            let latest = ui.input(|i| i.pointer.latest_pos());
+                            let outside = hover.is_none()
+                                || latest.is_none_or(|p| !ctx.content_rect().shrink(4.0).contains(p));
                             if outside {
-                                if let (Some(main_rect), Some(p)) = (self.main_inner_rect, pointer) {
+                                if let (Some(main_rect), Some(p)) = (self.main_inner_rect, latest) {
                                     self.detached_positions.insert(
                                         ses_id,
                                         Pos2::new(main_rect.min.x + p.x - 120.0, main_rect.min.y + p.y - 24.0),
@@ -684,7 +682,7 @@ impl WinTinApp {
                 layer.rect_filled(
                     ghost_rect,
                     CornerRadius::same(5),
-                    Color32::from_rgba_unmultiplied(44, 44, 52, 235),
+                    self.palette.floating_overlay_bg(),
                 );
                 layer.rect_stroke(
                     ghost_rect,
@@ -706,7 +704,7 @@ impl WinTinApp {
         // 5. Centered Profiles Modal (`Ctrl+K`)
         let modal_actions =
             show_profiles_modal(&ctx, &mut self.settings, &mut self.sidebar, &self.palette);
-        self.handle_sidebar_actions(&ctx, modal_actions);
+        self.handle_sidebar_actions(modal_actions);
 
         // 6. Detached Multi-Window Sessions (independent OS windows for Cubit UIA / dual-boxing)
         self.render_detached_windows(&ctx);
@@ -1118,10 +1116,7 @@ impl WinTinApp {
             );
             ui.add_space(16.0);
 
-            if ui
-                .add(primary_button("Open Profiles", &self.palette))
-                .clicked()
-            {
+            if ui.add(button("Open Profiles")).clicked() {
                 let sel = self.sidebar.profile_sel;
                 self.open_profiles_modal(sel);
             }
@@ -1132,11 +1127,10 @@ impl WinTinApp {
                 .spacing([20.0, 7.0])
                 .show(ui, |ui| {
                     let rows = [
-                        ("Ctrl+B", "Toggle sidebar"),
-                        ("Ctrl+K", "Open profiles"),
+                        ("Ctrl+B", "Toggle profiles sidebar"),
+                        ("Ctrl+K", "Open profiles modal"),
                         ("#ses name host port", "Connect from the input bar"),
-                        ("Ctrl+D", "Open inspector"),
-                        ("Drag tab", "Stack or 4-way split panes"),
+                        ("Drag tab", "Stack, split, or tear off window"),
                         ("Numpad 8 2 4 6 + -", "Move N, S, W, E, down, up"),
                     ];
                     for (key, desc) in rows {
@@ -1164,85 +1158,15 @@ impl WinTinApp {
         });
     }
 
-    fn handle_sidebar_actions(&mut self, ctx: &Context, actions: Vec<SidebarAction>) {
+    fn handle_sidebar_actions(&mut self, actions: Vec<SidebarAction>) {
         for act in actions {
             match act {
                 SidebarAction::Launch(spec) => self.launch_spec(spec),
                 SidebarAction::OpenProfilesModal(sel) => self.open_profiles_modal(sel),
-                SidebarAction::RunCommand(cmd) => {
-                    let active_name = self.focused_session_name();
-                    self.engine
-                        .submit_input_for_session(active_name.as_deref(), &cmd);
-                    self.process_engine_events();
-                }
-                SidebarAction::SettingsChanged { reload_fonts } => {
+                SidebarAction::SettingsChanged => {
                     self.palette = self.settings.effective_palette();
                     apply_settings_to_engine(&self.settings, &mut self.engine);
-                    if reload_fonts {
-                        configure_fonts(ctx, &self.settings.font_family);
-                    }
                     self.save_settings_if_enabled();
-                }
-                SidebarAction::ReadScript => {
-                    if let Some(path) = pick_script_file() {
-                        let active_name = self.focused_session_name();
-                        self.engine.submit_input_for_session(
-                            active_name.as_deref(),
-                            &format!("#read {{{}}}", path.display()),
-                        );
-                        self.process_engine_events();
-                    }
-                }
-                SidebarAction::WriteDefinitions => {
-                    if let Some(path) = rfd::FileDialog::new()
-                        .add_filter("WinTin scripts", &["tin", "txt"])
-                        .set_file_name("wintin26.tin")
-                        .save_file()
-                    {
-                        let active_name = self.focused_session_name();
-                        self.engine.submit_input_for_session(
-                            active_name.as_deref(),
-                            &format!("#write {{{}}}", path.display()),
-                        );
-                        self.process_engine_events();
-                    }
-                }
-                SidebarAction::ToggleLog => {
-                    let is_logging = self
-                        .engine
-                        .active_session()
-                        .is_some_and(|s| s.logfile.is_some());
-                    let active_name = self.focused_session_name();
-                    if is_logging {
-                        self.engine
-                            .submit_input_for_session(active_name.as_deref(), "#log");
-                    } else if let Some(path) = rfd::FileDialog::new()
-                        .add_filter("Log files", &["log", "txt"])
-                        .set_file_name("session.log")
-                        .save_file()
-                    {
-                        self.engine.submit_input_for_session(
-                            active_name.as_deref(),
-                            &format!("#log {{{}}}", path.display()),
-                        );
-                    }
-                    self.process_engine_events();
-                }
-                SidebarAction::DetachActiveSession => {
-                    if let Some(TabId::Session(ses_id)) = self.dock.focused_tab() {
-                        self.detach_session(ses_id);
-                    }
-                }
-                SidebarAction::TestBell => {
-                    self.sound.play_bell();
-                    self.set_toast("Bell");
-                }
-                SidebarAction::BrowseMspDir => {
-                    if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                        self.settings.msp_dir = dir.to_string_lossy().to_string();
-                        apply_settings_to_engine(&self.settings, &mut self.engine);
-                        self.save_settings_if_enabled();
-                    }
                 }
             }
         }
@@ -1275,7 +1199,6 @@ impl WinTinApp {
             }
 
             let mut should_dock = false;
-            let mut should_disconnect = false;
             let main_rect = self.main_inner_rect;
 
             ctx.show_viewport_immediate(vp_id, builder, |ui, _class| {
@@ -1293,55 +1216,36 @@ impl WinTinApp {
                         .open_search();
                 }
 
+                // Track dragging this popped-out OS window by its native titlebar back over
+                // the main window to show the 5-way drag compass and dock on release.
+                if let Some(outer) = vp_ctx.input(|i| i.viewport().outer_rect) {
+                    let prev = self.detached_outer_rects.insert(ses_id, outer);
+                    let moved = prev.is_some_and(|p| (p.min - outer.min).length_sq() > 1.0);
+                    let lmb_down = is_primary_mouse_down();
+                    let anchor = Pos2::new(outer.center().x, outer.min.y + 16.0);
+                    let was_dragging = self
+                        .detached_drag
+                        .is_some_and(|(drag_id, _)| drag_id == ses_id);
+
+                    if (moved || was_dragging) && lmb_down {
+                        if main_rect.is_some_and(|mr| mr.contains(anchor)) {
+                            self.detached_drag = Some((ses_id, anchor));
+                            ctx.request_repaint();
+                        } else if was_dragging {
+                            self.detached_drag = None;
+                            ctx.request_repaint();
+                        }
+                    } else if was_dragging && !lmb_down {
+                        if let Some((_, last_anchor)) = self.detached_drag.take() {
+                            if main_rect.is_some_and(|mr| mr.contains(last_anchor)) {
+                                should_dock = true;
+                            }
+                        }
+                        ctx.request_repaint();
+                    }
+                }
+
                 let salt = format!("detached_ses_{ses_id}");
-                let is_dragging = self
-                    .detached_drag
-                    .is_some_and(|(drag_id, _)| drag_id == ses_id);
-
-                // Clean draggable tab strip (no Dock / Disconnect buttons): drag tab back into main window to re-dock.
-                egui::Panel::top(format!("{salt}_top"))
-                    .exact_size(TAB_BAR_HEIGHT)
-                    .frame(surface_frame(&self.palette, Margin::symmetric(8, 5)))
-                    .show(ui, |ui| {
-                        ui.horizontal_centered(|ui| {
-                            let pill = draw_tab_pill(
-                                ui,
-                                ("detached_tab", ses_id),
-                                &disp_title,
-                                Some(self.palette.success()),
-                                0,
-                                true,
-                                is_dragging,
-                                &self.palette,
-                            );
-                            if pill.close_clicked {
-                                should_disconnect = true;
-                            }
-                            if pill.drag_started || (is_dragging && vp_ctx.input(|i| i.pointer.primary_down())) {
-                                if let (Some(vp_inner), Some(local_p)) = (
-                                    vp_ctx.input(|i| i.viewport().inner_rect),
-                                    vp_ctx.input(|i| i.pointer.latest_pos()),
-                                ) {
-                                    let global_p = Pos2::new(
-                                        vp_inner.min.x + local_p.x,
-                                        vp_inner.min.y + local_p.y,
-                                    );
-                                    self.detached_drag = Some((ses_id, global_p));
-                                    ctx.request_repaint();
-                                }
-                            } else if is_dragging {
-                                // Released: if over main window, re-dock into main window.
-                                if let Some((_, global_p)) = self.detached_drag.take() {
-                                    if let Some(mr) = main_rect {
-                                        if mr.contains(global_p) {
-                                            should_dock = true;
-                                        }
-                                    }
-                                }
-                            }
-                        });
-                    });
-
                 egui::CentralPanel::default()
                     .frame(egui::Frame::NONE)
                     .show(ui, |ui| {
@@ -1349,14 +1253,9 @@ impl WinTinApp {
                     });
             });
 
-            if should_disconnect {
-                self.detached_sessions.remove(&ses_id);
+            if should_dock {
                 self.detached_positions.remove(&ses_id);
-                self.engine
-                    .handle_session_closed(&ses_name, Some("Closed by user"));
-                self.process_engine_events();
-            } else if should_dock {
-                self.detached_positions.remove(&ses_id);
+                self.detached_outer_rects.remove(&ses_id);
                 if let Some((leaf_id, zone)) = self.detached_drop_target.take() {
                     self.detached_sessions.remove(&ses_id);
                     if let Some(idx) = self.engine.find_session_by_id(ses_id) {
@@ -1503,12 +1402,6 @@ impl WinTinApp {
         }
     }
 
-    fn focused_session_name(&self) -> Option<String> {
-        let id = self.focused_session_id()?;
-        let idx = self.engine.find_session_by_id(id)?;
-        Some(self.engine.sessions[idx].name.clone())
-    }
-
     fn unique_session_name(&self, preferred: &str) -> String {
         let base = preferred.trim();
         let base = if base.is_empty() { "ses" } else { base };
@@ -1527,7 +1420,6 @@ impl WinTinApp {
     fn handle_global_shortcuts(&mut self, ctx: &Context) {
         let mut toggle_sidebar = false;
         let mut open_profiles = false;
-        let mut toggle_inspector = false;
         let mut open_search = false;
         let mut copy_sel = false;
         let mut select_all = false;
@@ -1542,9 +1434,6 @@ impl WinTinApp {
             }
             if i.consume_key(Modifiers::COMMAND, Key::K) {
                 open_profiles = true;
-            }
-            if i.consume_key(Modifiers::COMMAND, Key::D) {
-                toggle_inspector = true;
             }
             if i.consume_key(Modifiers::COMMAND, Key::F) {
                 open_search = true;
@@ -1579,15 +1468,6 @@ impl WinTinApp {
                 let sel = self.sidebar.profile_sel;
                 self.open_profiles_modal(sel);
             }
-        }
-        if toggle_inspector {
-            if self.settings.show_sidebar && self.sidebar.tab == SidebarTab::Inspector {
-                self.settings.show_sidebar = false;
-            } else {
-                self.settings.show_sidebar = true;
-                self.sidebar.tab = SidebarTab::Inspector;
-            }
-            self.save_settings_if_enabled();
         }
         if open_search {
             if let Some(id) = self.focused_session_id() {
@@ -1787,4 +1667,15 @@ fn apply_settings_to_engine(settings: &AppSettings, engine: &mut WinTinEngine) {
     for ses in &mut engine.sessions {
         ses.buffer.set_max_lines(settings.max_scrollback_lines);
     }
+}
+
+#[cfg(windows)]
+fn is_primary_mouse_down() -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+    unsafe { (GetAsyncKeyState(VK_LBUTTON as i32) as u16 & 0x8000) != 0 }
+}
+
+#[cfg(not(windows))]
+fn is_primary_mouse_down() -> bool {
+    false
 }

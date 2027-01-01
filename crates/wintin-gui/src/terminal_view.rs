@@ -7,7 +7,7 @@
 //!   selection, live Ctrl+F search highlights, and clickable URLs.
 
 use crate::fonts::MONO_BOLD_FAMILY;
-use crate::theme::{card_frame, ThemePalette};
+use crate::theme::{button, card_frame, compact_button, text_input, ThemePalette};
 use egui::{
     Align2, CornerRadius, CursorIcon, FontFamily, FontId, Id, Key, Margin, Modifiers, Pos2, Rect,
     Response, RichText, ScrollArea, Sense, Stroke, TextFormat, TextStyle, Ui, Vec2,
@@ -370,17 +370,14 @@ pub fn show_terminal_viewport(
 
             response.context_menu(|ui| {
                 let has_sel = state.has_selection();
-                if ui
-                    .add_enabled(has_sel, egui::Button::new("Copy   Ctrl+C"))
-                    .clicked()
-                {
+                if ui.add_enabled(has_sel, button("Copy   Ctrl+C")).clicked() {
                     if let Some(txt) = state.selected_text(buffer) {
                         actions.push(TerminalAction::CopyText(txt));
                     }
                     ui.close();
                 }
                 if ui
-                    .add_enabled(has_sel, egui::Button::new("Save Selection..."))
+                    .add_enabled(has_sel, button("Save Selection..."))
                     .clicked()
                 {
                     if let Some(txt) = state.selected_text(buffer) {
@@ -733,7 +730,7 @@ fn show_search_overlay(
                     ui.set_width(overlay_w - 16.0);
                     ui.horizontal(|ui| {
                         let resp = ui.add(
-                            egui::TextEdit::singleline(&mut state.search_query)
+                            text_input(&mut state.search_query)
                                 .id(Id::unique((id_salt, "search_input")))
                                 .desired_width(155.0)
                                 .hint_text("Find...")
@@ -771,13 +768,13 @@ fn show_search_overlay(
                         };
                         ui.label(RichText::new(label).small().color(palette.muted_fg()));
 
-                        if ui.small_button("<").clicked() {
+                        if ui.add(compact_button("<")).clicked() {
                             step_search(state, true);
                         }
-                        if ui.small_button(">").clicked() {
+                        if ui.add(compact_button(">")).clicked() {
                             step_search(state, false);
                         }
-                        if ui.small_button("×").clicked() {
+                        if ui.add(compact_button("×")).clicked() {
                             state.close_search();
                         }
                     });
@@ -807,7 +804,7 @@ fn show_scroll_lock_pill(
     id_salt: &str,
     outer_rect: Rect,
     state: &mut TerminalViewState,
-    palette: &ThemePalette,
+    _palette: &ThemePalette,
 ) {
     let label = if state.unread_while_scrolled > 0 {
         format!("Bottom ({} new)", state.unread_while_scrolled)
@@ -820,12 +817,7 @@ fn show_scroll_lock_pill(
         .constrain_to(outer_rect)
         .order(egui::Order::Foreground)
         .show(ui.ctx(), |ui| {
-            let btn = egui::Button::new(RichText::new(label).small().color(palette.terminal_fg()))
-                .fill(palette.elevated_bg())
-                .stroke(Stroke::new(1.0, palette.border()))
-                .corner_radius(CornerRadius::same(12));
-
-            if ui.add(btn).clicked() {
+            if ui.add(compact_button(&label)).clicked() {
                 state.jump_to_bottom();
             }
         });

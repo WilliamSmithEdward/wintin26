@@ -373,7 +373,7 @@ pub fn show_input_bar(
         });
     }
 
-    surface_frame(palette, Margin::symmetric(10, 8)).show(ui, |ui| {
+    surface_frame(palette, Margin::same(8)).show(ui, |ui| {
         ui.set_min_size(ui.available_size());
         ui.horizontal_centered(|ui| {
             if password_mode {
@@ -439,7 +439,7 @@ pub fn show_input_bar(
             let input_hint = if password_mode { "Password" } else { "" };
             let response = input_box_frame(palette, is_focused && !modal_open)
                 .show(ui, |ui| {
-                    let inner_w = (avail_w - 22.0).max(80.0);
+                    let inner_w = (avail_w - 20.0).max(80.0);
                     let font = FontId::monospace(font_size.clamp(12.5, 18.0));
                     if is_multiline {
                         ui.add_sized(
