@@ -5,8 +5,7 @@ use std::net::TcpListener;
 use std::path::PathBuf;
 use wintin_core::ansi::AnsiColor;
 use wintin_gui::dock::{DropZone, TabId};
-use wintin_gui::panels::{DefCategory, InspectorTab};
-use wintin_gui::sidebar::{ProfileSelection, SidebarTab};
+use wintin_gui::sidebar::ProfileSelection;
 use wintin_gui::storage::{CharacterProfile, MudProfile, ScriptLayer};
 use wintin_gui::theme::ThemePalette;
 use wintin_gui::WinTinApp;
@@ -92,19 +91,9 @@ fn gui_renders_single_top_row_sidebar_tabs_and_uia_nodes() {
     assert!(harness.query_by_label("Session status (arctic)").is_some());
     assert!(harness.query_by_label("Terminal output (arctic)").is_some());
 
-    // Cycle every sidebar section cleanly.
+    // Toggle pure Profiles sidebar via Ctrl+B.
     harness.state_mut().settings.show_sidebar = true;
-    for tab in [
-        SidebarTab::Profiles,
-        SidebarTab::Inspector,
-        SidebarTab::Session,
-        SidebarTab::Settings,
-    ] {
-        harness.state_mut().sidebar.tab = tab;
-        harness.run_steps(2);
-    }
-
-    // Toggle sidebar via Ctrl+B.
+    harness.run_steps(2);
     harness.key_press_modifiers(Modifiers::COMMAND, Key::B);
     harness.run_steps(2);
     assert!(!harness.state().settings.show_sidebar);
@@ -114,26 +103,15 @@ fn gui_renders_single_top_row_sidebar_tabs_and_uia_nodes() {
 }
 
 #[test]
-fn gui_password_masking_and_bpp_smart_client_rendering() {
+fn gui_password_masking_hides_input_and_shows_badge() {
     let mut app = WinTinApp::new_headless();
     app.engine
         .create_local_session("demo", "127.0.0.1", 4000)
         .unwrap();
-    app.engine.submit_input("#bpp");
-    app.engine.feed_mud_text(
-        "demo",
-        concat!(
-            "BPP\r\nConfig\r\n1\r\nInventory\r\n2\r\nWear\r\nwear $1\r\nDrop\r\ndrop $1\r\nBPP\r\n",
-            "BPP\r\nContent\r\nInventory\r\n2\r\nDragon Helmet\r\nhelmet\r\n3\r\nIron Rations\r\nrations\r\n2\r\nBPP\r\n",
-            "Password: "
-        ),
-    );
+    app.engine.feed_mud_text("demo", "Password: ");
     app.process_engine_events();
+    app.sync_dock_tabs();
     assert!(app.engine.is_password_mode());
-
-    app.settings.show_sidebar = true;
-    app.sidebar.tab = SidebarTab::Inspector;
-    app.sidebar.inspector.tab = InspectorTab::SmartClient;
 
     let mut harness = Harness::builder()
         .with_size(Vec2::new(1120.0, 700.0))
@@ -144,8 +122,7 @@ fn gui_password_masking_and_bpp_smart_client_rendering() {
             app,
         );
     harness.run_steps(3);
-    assert!(harness.query_by_label("Wear").is_some());
-    assert_eq!(harness.query_all_by_label("Drop").count(), 2);
+    assert!(harness.query_by_label("Password").is_some());
 }
 
 #[test]
@@ -309,17 +286,45 @@ fn gui_uia_automation_submission_profile_inheritance_and_session_isolation() {
 }
 
 #[test]
-fn gui_inspector_priority_can_be_cleared_and_charcoal_visuals_are_consistent() {
-    let vis = ThemePalette::charcoal().to_egui_visuals();
+fn gui_charcoal_visuals_are_consistent_and_buttons_never_expand() {
+    let pal = ThemePalette::charcoal();
+    let vis = pal.to_egui_visuals();
     assert_ne!(vis.widgets.inactive.fg_stroke.color, vis.weak_text_color());
     assert_eq!(vis.interact_cursor, Some(egui::CursorIcon::PointingHand));
+    // Zero layout/size expansion on hover or click across all buttons and controls.
+    assert_eq!(vis.widgets.inactive.expansion, 0.0);
+    assert_eq!(vis.widgets.hovered.expansion, 0.0);
+    assert_eq!(vis.widgets.active.expansion, 0.0);
+    // Uniform corner radius and border stroke width across all widget states.
+    for state in [
+        &vis.widgets.noninteractive,
+        &vis.widgets.inactive,
+        &vis.widgets.hovered,
+        &vis.widgets.active,
+        &vis.widgets.open,
+    ] {
+        assert_eq!(state.corner_radius, egui::CornerRadius::same(5));
+        assert_eq!(state.bg_stroke.width, 1.0);
+    }
+    // Unified highlight border color shared across hover, active, dividers, and focus rings.
+    assert_eq!(vis.widgets.hovered.bg_stroke.color, pal.highlight_border());
+    assert_eq!(vis.widgets.hovered.fg_stroke.color, pal.highlight_border());
+    assert_eq!(vis.widgets.active.bg_stroke.color, pal.highlight_border());
+    assert_eq!(vis.selection.stroke.color, pal.highlight_border());
+    // Unified hover/active fills from ThemePalette.
+    assert_eq!(vis.widgets.hovered.bg_fill, pal.hover_bg());
+    assert_eq!(vis.widgets.active.bg_fill, pal.active_bg());
+    assert_eq!(vis.selection.bg_fill, pal.hover_bg());
 
+    // Live geometry check: command input sits cleanly inside viewport with symmetric
+    // left/right padding and never clips against the bottom edge.
     let mut app = WinTinApp::new_headless();
-    app.settings.show_sidebar = true;
-    app.sidebar.tab = SidebarTab::Inspector;
-    app.sidebar.inspector.tab = InspectorTab::Definitions;
-    app.sidebar.inspector.category = DefCategory::Actions;
-    app.sidebar.inspector.edit_priority = "5".to_string();
+    app.settings.show_sidebar = false;
+    app.engine
+        .create_local_session("demo", "127.0.0.1", 4000)
+        .unwrap();
+    app.process_engine_events();
+    app.sync_dock_tabs();
 
     let mut harness = Harness::builder()
         .with_size(Vec2::new(1100.0, 720.0))
@@ -329,21 +334,35 @@ fn gui_inspector_priority_can_be_cleared_and_charcoal_visuals_are_consistent() {
             },
             app,
         );
-    harness.run_steps(2);
-
-    harness.state_mut().sidebar.inspector.edit_priority.clear();
-    harness.run_steps(4);
-    assert_eq!(harness.state().sidebar.inspector.edit_priority, "");
+    harness.run_steps(3);
+    let input_node = harness
+        .query_by_label("Command input (demo)")
+        .expect("Command input node must exist");
+    let rect = input_node.rect();
+    assert!(rect.min.x >= 12.0, "input left margin too tight: {rect:?}");
+    assert!(
+        (1100.0 - rect.max.x) >= 12.0,
+        "input right margin too tight: {rect:?}"
+    );
+    assert!(
+        (720.0 - rect.max.y) >= 8.0,
+        "input bottom edge clipped: {rect:?}"
+    );
+    assert!(
+        (rect.min.x - (1100.0 - rect.max.x)).abs() <= 4.0,
+        "input left/right margins should be symmetric: {rect:?}"
+    );
 }
 
 #[test]
 fn dry_and_uia_architecture_invariants() {
     use wintin_gui::dock::{DockNode, DockState, SplitDir};
 
-    // 1. No legacy modal dialog or demo_mud source files exist, and all custom `egui::Frame::new()`
-    //    chrome builders are centralized exclusively inside `src/theme.rs` (DRY single source of truth).
+    // 1. No legacy modal dialog, demo_mud, or inspector panels files exist, and all custom
+    //    `egui::Frame::new()` chrome builders are centralized exclusively inside `src/theme.rs`.
     assert!(!std::path::Path::new("src/dialogs.rs").exists());
     assert!(!std::path::Path::new("src/demo_mud.rs").exists());
+    assert!(!std::path::Path::new("src/panels.rs").exists());
     for entry in std::fs::read_dir("src").expect("read crates/wintin-gui/src") {
         let path = entry.unwrap().path();
         if path.extension().and_then(|s| s.to_str()) == Some("rs")
@@ -356,17 +375,52 @@ fn dry_and_uia_architecture_invariants() {
                 path.display()
             );
             assert!(
+                !src.contains("Button::new(") && !src.contains(".small_button("),
+                "{} must use theme::button / theme::compact_button (at most 2 unified button styles)",
+                path.display()
+            );
+            assert!(
+                !src.contains("Color32::"),
+                "{} must not define colors outside ThemePalette in theme.rs",
+                path.display()
+            );
+            assert!(
                 !src.contains(".small().monospace()"),
                 "{} must not chain .small().monospace() (egui 0.38 overwrites .small() size)",
                 path.display()
             );
         }
     }
+    let theme_src = std::fs::read_to_string("src/theme.rs").unwrap();
+    let dock_src = std::fs::read_to_string("src/dock.rs").unwrap();
     let sidebar_src = std::fs::read_to_string("src/sidebar.rs").unwrap();
-    let panels_src = std::fs::read_to_string("src/panels.rs").unwrap();
-    assert!(sidebar_src.contains("tab_strip("));
-    assert!(panels_src.contains("tab_strip("));
+    let term_src = std::fs::read_to_string("src/terminal_view.rs").unwrap();
+
+    // Even inside theme.rs, `to_egui_visuals` must read strictly from ThemePalette accessors.
+    let visuals_start = theme_src
+        .find("pub fn to_egui_visuals")
+        .expect("to_egui_visuals present");
+    let visuals_end = theme_src[visuals_start..]
+        .find("pub fn apply_style")
+        .expect("apply_style follows to_egui_visuals");
+    let visuals_body = &theme_src[visuals_start..visuals_start + visuals_end];
+    assert!(
+        !visuals_body.contains("Color32::from_rgb") && !visuals_body.contains("Color32::from_rgba"),
+        "to_egui_visuals must only reference ThemePalette accessors, not raw RGB literals"
+    );
+
+    // Every custom clickable chrome widget must set CursorIcon::PointingHand.
+    assert!(theme_src.contains("on_hover_cursor(CursorIcon::PointingHand)"));
+    assert!(dock_src.contains("CursorIcon::PointingHand"));
+    assert!(sidebar_src.contains("on_hover_cursor(egui::CursorIcon::PointingHand)"));
+
     assert!(!sidebar_src.contains("rfd::FileDialog"));
+    for (name, src) in [("sidebar.rs", &sidebar_src), ("terminal_view.rs", &term_src)] {
+        assert!(
+            !src.contains("TextEdit::singleline") && !src.contains("TextEdit::multiline"),
+            "{name} must use theme::text_input / theme::text_area for uniform input padding"
+        );
+    }
 
     // 2. End-to-end 3-level ScriptLayer inheritance execution in WinTinEngine:
     //    Global -> MUD (overrides Global) -> Character (overrides MUD and Global).
@@ -554,7 +608,6 @@ fn gui_render_visual_verification_pngs() {
         });
         app.open_profiles_modal(ProfileSelection::Character(1, 0));
         app.settings.show_sidebar = true;
-        app.sidebar.tab = SidebarTab::Settings;
 
         let mut harness = Harness::builder()
             .with_size(Vec2::new(1200.0, 760.0))

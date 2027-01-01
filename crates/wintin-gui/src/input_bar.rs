@@ -2,8 +2,8 @@
 //! completion, Shift+Enter multi-line batching, password masking, WinTin `VK_*`
 //! key macros, and full Windows UIA / AccessKit automation support.
 
-use crate::theme::{chip, input_box_frame, primary_button, surface_frame, ThemePalette};
-use egui::{Align2, FontId, Id, Key, Margin, Modifiers, RichText, Ui, Vec2};
+use crate::theme::{chip, input_box_frame, surface_frame, ThemePalette};
+use egui::{Align2, FontId, Id, Key, Margin, Modifiers, RichText, Sense, Ui, Vec2};
 use std::collections::VecDeque;
 use wintin_core::WinTinEngine;
 
@@ -373,7 +373,8 @@ pub fn show_input_bar(
         });
     }
 
-    surface_frame(palette, Margin::symmetric(10, 6)).show(ui, |ui| {
+    surface_frame(palette, Margin::same(8)).show(ui, |ui| {
+        ui.set_min_size(ui.available_size());
         ui.horizontal_centered(|ui| {
             if password_mode {
                 chip(ui, "Password", palette.muted_fg(), palette);
@@ -433,8 +434,7 @@ pub fn show_input_bar(
                 move_cursor_end = true;
             }
 
-            let send_btn_width = 72.0;
-            let avail_w = (ui.available_width() - send_btn_width - 8.0).max(120.0);
+            let avail_w = ui.available_width().max(120.0);
             let is_multiline = !password_mode && state.text.contains('\n');
             let input_hint = if password_mode { "Password" } else { "" };
             let response = input_box_frame(palette, is_focused && !modal_open)
@@ -502,10 +502,17 @@ pub fn show_input_bar(
                 state.request_focus = false;
             }
 
-            let send_btn = primary_button("Send", palette).min_size(Vec2::new(66.0, 30.0));
-            if ui.add_enabled(!modal_open, send_btn).clicked() {
+            // Keep an invisible zero-footprint AccessKit `Send` invoke target so
+            // Cubit/UIA `SetValue` + `Invoke("Send")` keeps working with zero visual clutter.
+            let send_id = Id::unique((id_salt, "wintin_uia_send"));
+            let send_rect = egui::Rect::from_min_size(response.rect.right_center(), Vec2::ZERO);
+            let send_resp = ui.interact(send_rect, send_id, Sense::click());
+            ui.ctx().accesskit_node_builder(send_id, |node| {
+                node.set_role(egui::accesskit::Role::Button);
+                node.set_label("Send");
+            });
+            if !modal_open && send_resp.clicked() {
                 submit_now = true;
-                state.request_focus = true;
             }
 
             if let Some(lines) = uia_submitted_lines {

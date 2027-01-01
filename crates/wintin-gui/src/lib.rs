@@ -5,7 +5,6 @@ pub mod app;
 pub mod dock;
 pub mod fonts;
 pub mod input_bar;
-pub mod panels;
 pub mod sidebar;
 pub mod sound;
 pub mod storage;

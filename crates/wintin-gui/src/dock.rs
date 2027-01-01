@@ -433,26 +433,18 @@ pub fn paint_five_way_compass(
             )
             .shrink(4.0),
         };
-        painter.rect_filled(
-            preview,
-            CornerRadius::same(6),
-            Color32::from_rgba_unmultiplied(230, 230, 236, 26),
-        );
+        painter.rect_filled(preview, CornerRadius::same(6), palette.drop_preview_fill());
         painter.rect_stroke(
             preview,
             CornerRadius::same(6),
-            Stroke::new(1.5, palette.muted_fg()),
+            Stroke::new(1.5, palette.highlight_border()),
             egui::StrokeKind::Inside,
         );
     }
 
     // Draw the 5-way compass buttons.
     let bg_plate = Rect::from_center_size(center, Vec2::splat(btn * 3.0 + gap * 2.0 + 12.0));
-    painter.rect_filled(
-        bg_plate,
-        CornerRadius::same(8),
-        Color32::from_rgba_unmultiplied(20, 20, 23, 220),
-    );
+    painter.rect_filled(bg_plate, CornerRadius::same(8), palette.floating_overlay_bg());
     painter.rect_stroke(
         bg_plate,
         CornerRadius::same(8),
@@ -530,7 +522,7 @@ pub fn handle_splitter(
         *ratio = (*ratio + delta / total_extent).clamp(0.15, 0.85);
     }
     let col = if resp.hovered() || resp.dragged() {
-        palette.muted_fg()
+        palette.highlight_border()
     } else {
         palette.border()
     };
@@ -578,15 +570,16 @@ fn truncate_text_to_width(
     painter: &egui::Painter,
     text: &str,
     font_id: &egui::FontId,
+    color: Color32,
     max_width: f32,
 ) -> (String, bool) {
-    let full = painter.layout_no_wrap(text.to_string(), font_id.clone(), Color32::WHITE);
+    let full = painter.layout_no_wrap(text.to_string(), font_id.clone(), color);
     if full.size().x <= max_width {
         return (text.to_string(), false);
     }
     let ellipsis = "...";
     let ellipsis_w = painter
-        .layout_no_wrap(ellipsis.to_string(), font_id.clone(), Color32::WHITE)
+        .layout_no_wrap(ellipsis.to_string(), font_id.clone(), color)
         .size()
         .x;
     let budget = (max_width - ellipsis_w).max(0.0);
@@ -595,7 +588,7 @@ fn truncate_text_to_width(
         let mut next = out.clone();
         next.push(ch);
         let w = painter
-            .layout_no_wrap(next.clone(), font_id.clone(), Color32::WHITE)
+            .layout_no_wrap(next.clone(), font_id.clone(), color)
             .size()
             .x;
         if w > budget {
@@ -676,14 +669,12 @@ pub fn draw_tab_pill(
     let fill = if is_active {
         palette.elevated_bg()
     } else if hovered {
-        Color32::from_rgb(34, 34, 40)
+        palette.hover_bg()
     } else {
         palette.panel_bg()
     };
-    let stroke_col = if is_active {
-        palette.muted_fg()
-    } else if hovered {
-        Color32::from_rgb(82, 82, 92)
+    let stroke_col = if is_active || hovered {
+        palette.highlight_border()
     } else {
         palette.border()
     };
@@ -712,9 +703,10 @@ pub fn draw_tab_pill(
         let sep_w = sep_galley.size().x;
         let half_budget = ((text_budget - sep_w) * 0.5).max(16.0);
 
-        let (mud_str, mud_trunc) = truncate_text_to_width(painter, mud_part, &font_id, half_budget);
+        let (mud_str, mud_trunc) =
+            truncate_text_to_width(painter, mud_part, &font_id, fg, half_budget);
         let (char_str, char_trunc) =
-            truncate_text_to_width(painter, char_part, &font_id, half_budget);
+            truncate_text_to_width(painter, char_part, &font_id, fg, half_budget);
 
         let mud_g = painter.layout_no_wrap(mud_str, font_id.clone(), fg);
         let char_g = painter.layout_no_wrap(char_str, font_id.clone(), fg);
@@ -740,7 +732,7 @@ pub fn draw_tab_pill(
         );
         mud_trunc || char_trunc
     } else {
-        let (txt_str, trunc) = truncate_text_to_width(painter, label, &font_id, text_budget);
+        let (txt_str, trunc) = truncate_text_to_width(painter, label, &font_id, fg, text_budget);
         let galley = painter.layout_no_wrap(txt_str, font_id, fg);
         painter.galley(
             Pos2::new(x, (cy - galley.size().y * 0.5).round()),
@@ -774,7 +766,7 @@ pub fn draw_tab_pill(
     }
 
     if close_resp.hovered() {
-        painter.rect_filled(close_rect, CornerRadius::same(3), Color32::from_rgb(60, 60, 68));
+        painter.rect_filled(close_rect, CornerRadius::same(3), palette.hover_bg());
     }
     let x_col = if close_resp.hovered() {
         palette.terminal_fg()
