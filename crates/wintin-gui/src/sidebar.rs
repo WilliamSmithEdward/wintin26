@@ -31,6 +31,11 @@ pub struct SidebarState {
     pub profile_sel: ProfileSelection,
     pub show_profiles_modal: bool,
     pub script_conflict: Option<ScriptConflict>,
+    /// Tracks a brand-new character created in the current editing flow so
+    /// typing its initial name updates `<mud>_<name>.tin` automatically; once
+    /// established (modal closed, selection changed, script edited, or launched),
+    /// existing characters never have their script path auto-overwritten.
+    pub newly_created_char: Option<(usize, usize)>,
 }
 
 /// Actions emitted from the Profiles sidebar or modal back to `WinTinApp`.
@@ -353,6 +358,7 @@ pub fn show_profiles_modal(
         .any(|a| matches!(a, SidebarAction::Launch(_)));
     if close_clicked || launched {
         state.show_profiles_modal = false;
+        state.newly_created_char = None;
     }
 
     if changed {
@@ -522,7 +528,13 @@ fn show_profile_editor_body(
                     ui.end_row();
                 });
 
-            if name_changed {
+            // Clear `newly_created_char` if the user navigated to a different character.
+            if state.newly_created_char != Some((m_idx, c_idx)) {
+                state.newly_created_char = None;
+            }
+            let is_new_char = state.newly_created_char == Some((m_idx, c_idx));
+
+            if name_changed && is_new_char {
                 let cur = ch.layer.script_file.trim().to_string();
                 if cur.is_empty() || cur.eq_ignore_ascii_case(&old_default) {
                     let desired = default_character_script_path(&mud_name, &ch.name);
@@ -550,6 +562,8 @@ fn show_profile_editor_body(
             ) {
                 *changed = true;
                 if ch.layer.script_file != prev_script {
+                    // User explicitly chose/edited the script path -> it is now established.
+                    state.newly_created_char = None;
                     let desired = PathBuf::from(ch.layer.script_file.trim());
                     if !desired.as_os_str().is_empty() {
                         if let Some(suggested) = detect_script_conflict(&desired, &existing_others)
@@ -655,10 +669,6 @@ fn add_character_with_default_script(
     let existing_scripts = settings.collect_script_paths(None);
     let conflict = detect_script_conflict(&desired, &existing_scripts);
 
-    if conflict.is_none() {
-        ensure_starter_script_file(&desired, &mud_name, &char_name);
-    }
-
     settings.profiles[m_idx].characters.push(CharacterProfile {
         name: char_name,
         layer: ScriptLayer {
@@ -666,8 +676,10 @@ fn add_character_with_default_script(
             commands: String::new(),
         },
     });
-    let sel = ProfileSelection::Character(m_idx, settings.profiles[m_idx].characters.len() - 1);
+    let c_idx = settings.profiles[m_idx].characters.len() - 1;
+    let sel = ProfileSelection::Character(m_idx, c_idx);
     state.profile_sel = sel;
+    state.newly_created_char = Some((m_idx, c_idx));
     state.script_conflict = conflict.map(|suggested| ScriptConflict {
         target: sel,
         existing: desired,
