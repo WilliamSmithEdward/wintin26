@@ -135,7 +135,7 @@ pub struct AppSettings {
     pub wrap_length: usize,
     pub auto_wrap_viewport: bool,
     pub max_scrollback_lines: usize,
-    pub show_inspector: bool,
+    pub show_sidebar: bool,
     pub raw_ansi_mode: bool,
 
     // Optional user color overrides.
@@ -170,7 +170,7 @@ impl Default for AppSettings {
             wrap_length: 120,
             auto_wrap_viewport: true,
             max_scrollback_lines: 200_000,
-            show_inspector: false,
+            show_sidebar: true,
             raw_ansi_mode: false,
             custom_fg: None,
             custom_bg: None,

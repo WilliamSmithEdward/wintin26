@@ -2,8 +2,8 @@
 //! typography scale, and DRY UI widget helpers for WinTin26.
 
 use egui::{
-    Align2, Color32, Context, CornerRadius, CursorIcon, FontFamily, FontId, Margin, RichText,
-    Stroke, TextStyle, Ui, Vec2, Visuals,
+    Color32, Context, CornerRadius, CursorIcon, FontFamily, FontId, Margin, Pos2, Rect, RichText,
+    Sense, Stroke, TextStyle, Ui, Vec2, Visuals,
 };
 use serde::{Deserialize, Serialize};
 use wintin_core::ansi::{AnsiColor, ColorState};
@@ -293,10 +293,10 @@ pub fn primary_button<'a>(label: &str, palette: &ThemePalette) -> egui::Button<'
     egui::Button::new(
         RichText::new(label)
             .strong()
-            .color(palette.accent_fg()),
+            .color(palette.terminal_fg()),
     )
-    .fill(palette.accent())
-    .stroke(Stroke::new(1.0, palette.accent()))
+    .fill(Color32::from_rgb(52, 52, 60))
+    .stroke(Stroke::new(1.0, Color32::from_rgb(84, 84, 94)))
     .corner_radius(CornerRadius::same(5))
 }
 
@@ -320,14 +320,52 @@ pub fn card_frame(palette: &ThemePalette) -> egui::Frame {
         .inner_margin(Margin::symmetric(8, 6))
 }
 
-pub fn modal_window<'a>(title: &'a str, open: &'a mut bool, size: Vec2) -> egui::Window<'a> {
-    egui::Window::new(title)
-        .open(open)
-        .order(egui::Order::Foreground)
-        .collapsible(false)
-        .resizable(false)
-        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-        .fixed_size(size)
+/// Vector-drawn `[| ]` sidebar toggle icon button matching modern charcoal toolbars.
+pub fn sidebar_toggle_button(ui: &mut Ui, active: bool, palette: &ThemePalette) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(28.0, 26.0), Sense::click());
+    let bg = if resp.hovered() {
+        Color32::from_rgb(50, 50, 57)
+    } else if active {
+        palette.elevated_bg()
+    } else {
+        Color32::TRANSPARENT
+    };
+    ui.painter().rect_filled(rect, CornerRadius::same(5), bg);
+    if active || resp.hovered() {
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::same(5),
+            Stroke::new(1.0, palette.border()),
+            egui::StrokeKind::Inside,
+        );
+    }
+
+    let icon_rect = Rect::from_center_size(rect.center(), Vec2::new(15.0, 12.0));
+    let fg = if active || resp.hovered() {
+        palette.terminal_fg()
+    } else {
+        palette.muted_fg()
+    };
+    ui.painter().rect_stroke(
+        icon_rect,
+        CornerRadius::same(2),
+        Stroke::new(1.4, fg),
+        egui::StrokeKind::Inside,
+    );
+    let split_x = icon_rect.min.x + 5.0;
+    if active {
+        let filled = Rect::from_min_max(icon_rect.min, Pos2::new(split_x, icon_rect.max.y));
+        ui.painter().rect_filled(filled, CornerRadius::same(1), fg);
+    } else {
+        ui.painter().line_segment(
+            [
+                Pos2::new(split_x, icon_rect.min.y),
+                Pos2::new(split_x, icon_rect.max.y),
+            ],
+            Stroke::new(1.3, fg),
+        );
+    }
+    resp
 }
 
 pub fn chip(ui: &mut Ui, text: &str, color: Color32, palette: &ThemePalette) {

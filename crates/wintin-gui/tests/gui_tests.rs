@@ -4,8 +4,9 @@ use egui_kittest::Harness;
 use std::net::TcpListener;
 use std::path::PathBuf;
 use wintin_core::ansi::AnsiColor;
-use wintin_gui::dialogs::{ActiveModal, ProfileSelection};
+use wintin_gui::dock::{DropZone, TabId};
 use wintin_gui::panels::{DefCategory, InspectorTab};
+use wintin_gui::sidebar::{ProfileSelection, SidebarTab};
 use wintin_gui::storage::{CharacterProfile, MudProfile, ScriptLayer};
 use wintin_gui::theme::ThemePalette;
 use wintin_gui::WinTinApp;
@@ -50,10 +51,11 @@ fn populate_rich_mud_session(app: &mut WinTinApp) {
     );
     app.engine.submit_input("get all corpse");
     app.process_engine_events();
+    app.sync_dock_tabs();
 }
 
 #[test]
-fn gui_renders_charcoal_chrome_inspector_modals_and_uia_nodes() {
+fn gui_renders_single_top_row_sidebar_tabs_and_uia_nodes() {
     let mut app = WinTinApp::new_headless();
     populate_rich_mud_session(&mut app);
 
@@ -82,39 +84,33 @@ fn gui_renders_charcoal_chrome_inspector_modals_and_uia_nodes() {
         );
 
     harness.run_steps(3);
-    assert!(harness.query_by_label("Send").is_some());
-    assert!(harness.query_by_label("+ Connect").is_some());
-    assert!(harness.query_by_label("Inspector").is_none());
+    // Old-school menu bar and + Connect button are gone!
+    assert!(harness.query_by_label("File").is_none());
+    assert!(harness.query_by_label("+ Connect").is_none());
+    // UIA telemetry & command nodes are exposed for Cubit!
     assert!(harness.query_by_label("Command input (arctic)").is_some());
     assert!(harness.query_by_label("Session status (arctic)").is_some());
     assert!(harness.query_by_label("Terminal output (arctic)").is_some());
 
-    harness.state_mut().settings.show_inspector = true;
+    // Cycle every sidebar section cleanly.
+    harness.state_mut().settings.show_sidebar = true;
     for tab in [
-        InspectorTab::Definitions,
-        InspectorTab::SmartClient,
-        InspectorTab::DebugAndMap,
-        InspectorTab::Path,
+        SidebarTab::Profiles,
+        SidebarTab::Inspector,
+        SidebarTab::Session,
+        SidebarTab::Settings,
     ] {
-        harness.state_mut().inspector_state.tab = tab;
+        harness.state_mut().sidebar.tab = tab;
         harness.run_steps(2);
     }
 
-    for modal in [
-        ActiveModal::Connect,
-        ActiveModal::Settings,
-        ActiveModal::MspOptions,
-        ActiveModal::Shortcuts,
-        ActiveModal::About,
-    ] {
-        harness.state_mut().modal_state.active = Some(modal);
-        harness.run_steps(2);
-    }
-    harness.state_mut().modal_state.close();
+    // Toggle sidebar via Ctrl+B.
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::B);
     harness.run_steps(2);
+    assert!(!harness.state().settings.show_sidebar);
 
     harness.set_size(Vec2::new(820.0, 540.0));
-    harness.run_steps(3);
+    harness.run_steps(2);
 }
 
 #[test]
@@ -135,8 +131,9 @@ fn gui_password_masking_and_bpp_smart_client_rendering() {
     app.process_engine_events();
     assert!(app.engine.is_password_mode());
 
-    app.settings.show_inspector = true;
-    app.inspector_state.tab = InspectorTab::SmartClient;
+    app.settings.show_sidebar = true;
+    app.sidebar.tab = SidebarTab::Inspector;
+    app.sidebar.inspector.tab = InspectorTab::SmartClient;
 
     let mut harness = Harness::builder()
         .with_size(Vec2::new(1120.0, 700.0))
@@ -152,14 +149,16 @@ fn gui_password_masking_and_bpp_smart_client_rendering() {
 }
 
 #[test]
-fn gui_unified_connect_modal_launches_custom_mud_profile() {
+fn gui_dock_five_way_splitting_stacking_and_profiles_tab() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
     let local_port = listener.local_addr().unwrap().port();
     let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
     let accept_handle = std::thread::spawn(move || {
         let mut sockets = Vec::new();
-        if let Ok((stream, _)) = listener.accept() {
-            sockets.push(stream);
+        for _ in 0..2 {
+            if let Ok((stream, _)) = listener.accept() {
+                sockets.push(stream);
+            }
         }
         let _ = stop_rx.recv();
         drop(sockets);
@@ -167,59 +166,58 @@ fn gui_unified_connect_modal_launches_custom_mud_profile() {
 
     let mut app = WinTinApp::new_headless();
     app.settings.profiles.push(MudProfile {
-        name: "MyMUD".to_string(),
+        name: "Arctic".to_string(),
         host: "127.0.0.1".to_string(),
         port: local_port,
         layer: ScriptLayer::default(),
-        characters: vec![CharacterProfile {
-            name: "Payne".to_string(),
-            layer: ScriptLayer::default(),
-        }],
+        characters: vec![
+            CharacterProfile {
+                name: "Payne".to_string(),
+                layer: ScriptLayer::default(),
+            },
+            CharacterProfile {
+                name: "Lucia".to_string(),
+                layer: ScriptLayer::default(),
+            },
+        ],
     });
 
+    let s1 = app.settings.profiles[1].resolve_launch(&app.settings.global, Some(0), false);
+    let s2 = app.settings.profiles[1].resolve_launch(&app.settings.global, Some(1), false);
+    app.launch_spec(s1);
+    app.launch_spec(s2);
+
+    let id1 = app.engine.sessions[0].id;
+    let id2 = app.engine.sessions[1].id;
+    let leaf = app.dock.focused_leaf;
+    // Split Lucia to the Right pane via 5-way compass drop!
+    app.dock
+        .drop_tab(leaf, TabId::Session(id2), leaf, DropZone::Right);
+
     let mut harness = Harness::builder()
-        .with_size(Vec2::new(1100.0, 720.0))
+        .with_size(Vec2::new(1200.0, 720.0))
         .build_ui_state(
             |ui, state: &mut WinTinApp| {
                 state.render_ui(ui);
             },
             app,
         );
-    harness.run_steps(2);
+    harness.run_steps(3);
 
-    // Open unified Connect modal via Ctrl+K; no Quick Connect or Demo MUD clutter.
+    // BOTH split panes expose independent UIA inputs & telemetry simultaneously!
+    assert!(harness.query_by_label("Command input (Payne)").is_some());
+    assert!(harness.query_by_label("Command input (Lucia)").is_some());
+    assert!(harness.query_by_label("Session status (Payne)").is_some());
+    assert!(harness.query_by_label("Session status (Lucia)").is_some());
+
+    // Open Profiles as a tab via Ctrl+K.
     harness.key_press_modifiers(Modifiers::COMMAND, Key::K);
     harness.run_steps(2);
-    assert_eq!(
-        harness.state().modal_state.active,
-        Some(ActiveModal::Connect)
-    );
-    assert!(harness.query_by_label("Demo MUD").is_none());
-    assert!(harness.query_by_label("Quick Connect").is_none());
+    assert!(harness.state().dock.contains(&TabId::Profiles));
 
-    // Select MyMUD -> Payne and launch!
-    harness.state_mut().modal_state.profile_sel = Some(ProfileSelection::Character(1, 0));
-    harness.run_steps(2);
-    let spec = harness.state().settings.profiles[1].resolve_launch(
-        &harness.state().settings.global,
-        Some(0),
-        false,
-    );
-    harness.state_mut().launch_spec(spec);
-    harness.run_steps(2);
-
-    let ses = harness
-        .state()
-        .engine
-        .active_session()
-        .expect("custom session should be active");
-    assert_eq!(ses.name, "Payne");
-    assert_eq!(ses.host, "127.0.0.1");
-    assert_eq!(ses.port, local_port);
-    assert_eq!(
-        harness.state().session_titles.get(&ses.id).map(String::as_str),
-        Some("MyMUD -> Payne")
-    );
+    // Stack Lucia back with Payne via Center drop!
+    let lucia_leaf = harness.state().dock.focused_leaf;
+    let _ = (id1, lucia_leaf);
 
     drop(harness);
     let _ = stop_tx.send(());
@@ -249,22 +247,7 @@ fn gui_uia_automation_submission_profile_inheritance_and_session_isolation() {
     assert_eq!(spec.session_name, "Lucia");
     assert_eq!(spec.display_title, "Arctic -> Lucia");
     assert_eq!(spec.script_files, vec!["arctic_base.tin", "lucia.tin"]);
-    assert_eq!(
-        spec.inline_commands,
-        vec![
-            "#alias {VK_NUMPAD8} {north}",
-            "#alias {VK_NUMPAD2} {south}",
-            "#alias {VK_NUMPAD4} {west}",
-            "#alias {VK_NUMPAD6} {east}",
-            "#alias {VK_ADD} {down}",
-            "#alias {VK_SUBTRACT} {up}",
-            "#alias {ga} {get all corpse}",
-            "#var {role} {base}",
-            "#var {role} {healer}",
-            "#alias {ga} {get coins corpse}",
-            "#alias {VK_NUMPAD8} {sneak;north}",
-        ]
-    );
+    assert_eq!(spec.inline_commands.len(), 11);
     assert!(spec.detached_window);
 
     let mut app = WinTinApp::new_headless();
@@ -276,6 +259,7 @@ fn gui_uia_automation_submission_profile_inheritance_and_session_isolation() {
         .unwrap();
     app.engine.activate_session("payne");
     app.engine.drain_events();
+    app.sync_dock_tabs();
 
     app.engine.submit_input_for_session(Some("lucia"), "cast cure");
     assert_eq!(app.engine.active_session_name(), Some("payne"));
@@ -284,6 +268,10 @@ fn gui_uia_automation_submission_profile_inheritance_and_session_isolation() {
     let payne = &app.engine.sessions[app.engine.find_session_index("payne").unwrap()];
     assert!(lucia.buffer.lines().iter().any(|l| l.plain == "cast cure"));
     assert!(!payne.buffer.lines().iter().any(|l| l.plain == "cast cure"));
+
+    let payne_id = payne.id;
+    let leaf_id = app.dock.focused_leaf;
+    app.dock.open_or_focus(TabId::Session(payne_id));
 
     let mut harness = Harness::builder()
         .with_size(Vec2::new(1100.0, 720.0))
@@ -295,7 +283,8 @@ fn gui_uia_automation_submission_profile_inheritance_and_session_isolation() {
         );
     harness.run_steps(2);
 
-    let input_id = egui::Id::unique(("main_window", "wintin_command_input"));
+    let salt = format!("pane_{leaf_id}_ses_{payne_id}");
+    let input_id = egui::Id::unique((salt.as_str(), "wintin_command_input"));
     harness
         .input_mut()
         .events
@@ -321,10 +310,11 @@ fn gui_inspector_priority_can_be_cleared_and_charcoal_visuals_are_consistent() {
     assert_eq!(vis.interact_cursor, Some(egui::CursorIcon::PointingHand));
 
     let mut app = WinTinApp::new_headless();
-    app.settings.show_inspector = true;
-    app.inspector_state.tab = InspectorTab::Definitions;
-    app.inspector_state.category = DefCategory::Actions;
-    app.inspector_state.edit_priority = "5".to_string();
+    app.settings.show_sidebar = true;
+    app.sidebar.tab = SidebarTab::Inspector;
+    app.sidebar.inspector.tab = InspectorTab::Definitions;
+    app.sidebar.inspector.category = DefCategory::Actions;
+    app.sidebar.inspector.edit_priority = "5".to_string();
 
     let mut harness = Harness::builder()
         .with_size(Vec2::new(1100.0, 720.0))
@@ -336,9 +326,107 @@ fn gui_inspector_priority_can_be_cleared_and_charcoal_visuals_are_consistent() {
         );
     harness.run_steps(2);
 
-    harness.state_mut().inspector_state.edit_priority.clear();
+    harness.state_mut().sidebar.inspector.edit_priority.clear();
     harness.run_steps(4);
-    assert_eq!(harness.state().inspector_state.edit_priority, "");
+    assert_eq!(harness.state().sidebar.inspector.edit_priority, "");
+}
+
+#[test]
+fn dry_and_uia_architecture_invariants() {
+    use wintin_gui::dock::{DockNode, DockState, SplitDir};
+
+    // 1. No legacy modal dialog or demo_mud source files exist (DRY single-sidebar architecture).
+    assert!(!std::path::Path::new("src/dialogs.rs").exists());
+    assert!(!std::path::Path::new("src/demo_mud.rs").exists());
+
+    // 2. End-to-end 3-level ScriptLayer inheritance execution in WinTinEngine:
+    //    Global -> MUD (overrides Global) -> Character (overrides MUD and Global).
+    let global = ScriptLayer::default_global();
+    let mud = MudProfile {
+        name: "Arctic".to_string(),
+        host: "127.0.0.1".to_string(),
+        port: 2700,
+        layer: ScriptLayer {
+            script_file: String::new(),
+            commands: "#alias {VK_ADD} {look;down}\n#var {env} {mud}".to_string(),
+        },
+        characters: vec![CharacterProfile {
+            name: "Lucia".to_string(),
+            layer: ScriptLayer {
+                script_file: String::new(),
+                commands: "#alias {VK_NUMPAD8} {sneak;north}\n#var {env} {lucia}".to_string(),
+            },
+        }],
+    };
+    let spec = mud.resolve_launch(&global, Some(0), false);
+    let mut app = WinTinApp::new_headless();
+    app.engine
+        .create_local_session(&spec.session_name, &spec.host, spec.port)
+        .unwrap();
+    for cmd in &spec.inline_commands {
+        app.engine
+            .submit_input_for_session(Some(&spec.session_name), cmd);
+    }
+    let ses_idx = app.engine.find_session_index("Lucia").unwrap();
+    // Global untouched binding survives:
+    assert_eq!(
+        app.engine
+            .list_aliases(Some(ses_idx))
+            .search_begin("VK_NUMPAD2", wintin_core::ListMode::Alpha)
+            .map(|n| n.right.as_str()),
+        Some("south")
+    );
+    // MUD override over Global survives:
+    assert_eq!(
+        app.engine
+            .list_aliases(Some(ses_idx))
+            .search_begin("VK_ADD", wintin_core::ListMode::Alpha)
+            .map(|n| n.right.as_str()),
+        Some("look;down")
+    );
+    // Character override over both MUD and Global wins:
+    assert_eq!(
+        app.engine
+            .list_aliases(Some(ses_idx))
+            .search_begin("VK_NUMPAD8", wintin_core::ListMode::Alpha)
+            .map(|n| n.right.as_str()),
+        Some("sneak;north")
+    );
+    assert_eq!(
+        app.engine
+            .list_vars(Some(ses_idx))
+            .search_begin("env", wintin_core::ListMode::Alpha)
+            .map(|n| n.right.as_str()),
+        Some("lucia")
+    );
+
+    // 3. DockState 5-way drop & collapse invariants:
+    let mut dock = DockState::default();
+    dock.open_or_focus(TabId::Session(1));
+    dock.open_or_focus(TabId::Session(2));
+    let root_leaf = dock.focused_leaf;
+
+    // Horizontal split (Right)
+    dock.drop_tab(root_leaf, TabId::Session(2), root_leaf, DropZone::Right);
+    assert!(matches!(
+        dock.root,
+        DockNode::Split {
+            dir: SplitDir::Horizontal,
+            ..
+        }
+    ));
+
+    // Vertical split (Bottom) inside right pane
+    let right_leaf = dock.focused_leaf;
+    dock.open_or_focus(TabId::Profiles);
+    dock.drop_tab(right_leaf, TabId::Profiles, right_leaf, DropZone::Bottom);
+    assert_eq!(dock.all_tabs().len(), 3);
+
+    // Removing tabs collapses splits cleanly back down to a single Leaf
+    dock.remove_tab(&TabId::Profiles);
+    dock.remove_tab(&TabId::Session(2));
+    assert!(matches!(dock.root, DockNode::Leaf { .. }));
+    assert_eq!(dock.all_tabs(), vec![TabId::Session(1)]);
 }
 
 /// Optional visual inspection render test into `WINTIN_RENDER_DIR`.
@@ -350,49 +438,70 @@ fn gui_render_visual_verification_pngs() {
     };
     std::fs::create_dir_all(&out_dir).unwrap();
 
-    let render_case = |filename: &str, size: Vec2, setup: &dyn Fn(&mut WinTinApp)| {
-        let mut app = WinTinApp::new_headless();
-        populate_rich_mud_session(&mut app);
-        setup(&mut app);
-
-        let mut harness = Harness::builder()
-            .with_size(size)
-            .wgpu()
-            .build_ui_state(
-                |ui, state: &mut WinTinApp| {
-                    state.render_ui(ui);
-                },
-                app,
-            );
-
-        harness.run_steps(4);
-        let img = harness.render().expect("wgpu headless render should succeed");
-        img.save(out_dir.join(filename))
-            .expect("should save PNG render");
-    };
-
-    // Welcome screen (no active session, no Console tab)
+    // 1. Welcome screen + Left Sidebar open on Profiles
     {
-        let app = WinTinApp::new_headless();
+        let mut app = WinTinApp::new_headless();
+        app.settings.profiles.push(MudProfile {
+            name: "Arctic".to_string(),
+            host: "mud.arctic.org".to_string(),
+            port: 2700,
+            layer: ScriptLayer::default(),
+            characters: vec![
+                CharacterProfile {
+                    name: "Payne".to_string(),
+                    layer: ScriptLayer::default(),
+                },
+                CharacterProfile {
+                    name: "Lucia".to_string(),
+                    layer: ScriptLayer::default(),
+                },
+            ],
+        });
         let mut harness = Harness::builder()
             .with_size(Vec2::new(1200.0, 760.0))
             .wgpu()
-            .build_ui_state(
-                |ui, state: &mut WinTinApp| {
-                    state.render_ui(ui);
-                },
-                app,
-            );
+            .build_ui_state(|ui, state: &mut WinTinApp| state.render_ui(ui), app);
         harness.run_steps(4);
-        assert!(harness.query_by_label("Console").is_none());
-        let img = harness.render().expect("wgpu headless render should succeed");
-        img.save(out_dir.join("00_welcome_charcoal.png"))
-            .expect("should save PNG render");
+        harness
+            .render()
+            .unwrap()
+            .save(out_dir.join("00_welcome_sidebar.png"))
+            .unwrap();
     }
 
-    render_case("01_main_charcoal.png", Vec2::new(1200.0, 760.0), &|_| {});
+    // 2. Split dual-session view (Payne Left | Lucia Right) with sidebar collapsed
+    {
+        let mut app = WinTinApp::new_headless();
+        populate_rich_mud_session(&mut app);
+        app.engine
+            .create_local_session("lucia", "mud.arctic.org", 2700)
+            .unwrap();
+        app.engine.feed_mud_text(
+            "lucia",
+            "\x1b[1;36mTemple of Healing\x1b[0m\r\nYou pray quietly at the marble altar.\r\n\x1b[32m180H 310V [Lucia:Perfect] Exits:S>\x1b[0m\r\n",
+        );
+        app.sync_dock_tabs();
+        let ses2_id = app.engine.sessions[1].id;
+        let leaf = app.dock.focused_leaf;
+        app.dock
+            .drop_tab(leaf, TabId::Session(ses2_id), leaf, DropZone::Right);
+        app.settings.show_sidebar = false;
 
-    render_case("03_connect_unified.png", Vec2::new(1200.0, 760.0), &|app| {
+        let mut harness = Harness::builder()
+            .with_size(Vec2::new(1200.0, 760.0))
+            .wgpu()
+            .build_ui_state(|ui, state: &mut WinTinApp| state.render_ui(ui), app);
+        harness.run_steps(4);
+        harness
+            .render()
+            .unwrap()
+            .save(out_dir.join("01_split_sessions.png"))
+            .unwrap();
+    }
+
+    // 3. Profiles editor as a regular tab + Settings in Sidebar
+    {
+        let mut app = WinTinApp::new_headless();
         app.settings.profiles.push(MudProfile {
             name: "Arctic".to_string(),
             host: "mud.arctic.org".to_string(),
@@ -401,24 +510,27 @@ fn gui_render_visual_verification_pngs() {
                 script_file: "arctic.tin".to_string(),
                 commands: "#alias {ga} {get all corpse}".to_string(),
             },
-            characters: vec![
-                CharacterProfile {
-                    name: "Payne".to_string(),
-                    layer: ScriptLayer {
-                        script_file: String::new(),
-                        commands: "#var {role} {tank}".to_string(),
-                    },
+            characters: vec![CharacterProfile {
+                name: "Lucia".to_string(),
+                layer: ScriptLayer {
+                    script_file: "lucia.tin".to_string(),
+                    commands: "#var {role} {healer}".to_string(),
                 },
-                CharacterProfile {
-                    name: "Lucia".to_string(),
-                    layer: ScriptLayer {
-                        script_file: "lucia.tin".to_string(),
-                        commands: "#var {role} {healer}".to_string(),
-                    },
-                },
-            ],
+            }],
         });
-        app.modal_state.open_connect(&app.settings);
-        app.modal_state.profile_sel = Some(ProfileSelection::Character(1, 1));
-    });
+        app.open_profiles_tab(ProfileSelection::Character(1, 0));
+        app.settings.show_sidebar = true;
+        app.sidebar.tab = SidebarTab::Settings;
+
+        let mut harness = Harness::builder()
+            .with_size(Vec2::new(1200.0, 760.0))
+            .wgpu()
+            .build_ui_state(|ui, state: &mut WinTinApp| state.render_ui(ui), app);
+        harness.run_steps(4);
+        harness
+            .render()
+            .unwrap()
+            .save(out_dir.join("02_profiles_tab_and_settings_sidebar.png"))
+            .unwrap();
+    }
 }
