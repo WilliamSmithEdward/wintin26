@@ -494,12 +494,14 @@ pub fn show_input_bar(
                 }
                 _ => true,
             });
-            let enter = !state.text.is_empty() && i.consume_key(Modifiers::NONE, Key::Enter);
+            let has_text_or_incoming =
+                !state.text.is_empty() || !typed_text.is_empty() || pasted_text.is_some();
+            let enter = has_text_or_incoming && i.consume_key(Modifiers::NONE, Key::Enter);
             let up = is_primary_pane && !password_mode && i.consume_key(Modifiers::NONE, Key::ArrowUp);
             let down =
                 is_primary_pane && !password_mode && i.consume_key(Modifiers::NONE, Key::ArrowDown);
             let backspace = is_primary_pane
-                && !state.text.is_empty()
+                && (!state.text.is_empty() || !typed_text.is_empty())
                 && no_mods
                 && i.consume_key(Modifiers::NONE, Key::Backspace);
             (enter, up, down, backspace)
@@ -512,21 +514,24 @@ pub fn show_input_bar(
                 move_cursor_end = true;
                 state.request_focus = true;
             }
-        } else if !typed_text.is_empty() {
+        }
+        if !typed_text.is_empty() {
             // Instant type-to-focus: first keystroke lands in the prompt with zero dropped chars.
             state.text.push_str(&typed_text);
             state.reset_tab_cycle();
             state.history_index = None;
             move_cursor_end = true;
             state.request_focus = true;
-        } else if backspace {
+        }
+        if backspace {
             state.text.pop();
             state.reset_tab_cycle();
             state.history_index = None;
             move_cursor_end = true;
             state.request_focus = true;
-        } else if enter {
-            // UIA automation path: `ValuePattern.SetValue("cmd")` without focusing, followed by Enter.
+        }
+        if enter {
+            // Supports both UIA `SetValue` + Enter and fast same-frame type-to-focus + Enter.
             submit_now = true;
         } else if up {
             state.reset_tab_cycle();

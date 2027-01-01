@@ -309,6 +309,8 @@ impl TcpTransport {
         let _ = stream.set_nodelay(true);
         let mut reader = stream.try_clone()?;
         let mut writer = stream.try_clone()?;
+        // Bound blocking writes so a blackholed/stalled TCP socket can never deadlock `close()`.
+        let _ = writer.set_write_timeout(Some(Duration::from_millis(500)));
 
         let (write_tx, write_rx) = mpsc::channel::<Vec<u8>>();
         let writer_name = session_name.clone();
