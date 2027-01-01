@@ -460,9 +460,9 @@ pub fn paint_resize_grip(
     palette: &ThemePalette,
 ) {
     let pill_size = if vertical_divider {
-        Vec2::new(6.0, 28.0)
+        Vec2::new(7.0, 29.0)
     } else {
-        Vec2::new(28.0, 6.0)
+        Vec2::new(29.0, 7.0)
     };
     let pill_rect = Rect::from_center_size(center, pill_size);
     let bg = if active {

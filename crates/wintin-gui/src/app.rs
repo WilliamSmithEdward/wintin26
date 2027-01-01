@@ -635,7 +635,8 @@ impl WinTinApp {
                     self.handle_sidebar_actions(actions);
                 });
             let r = panel_resp.response.rect;
-            sidebar_divider_center = Some(Pos2::new(r.max.x, r.center().y));
+            // Align with the exact center of the 1px right panel border stroke.
+            sidebar_divider_center = Some(Pos2::new(r.max.x - 0.5, r.center().y.round()));
         }
 
         // 4. Central Panel: Recursive Split-Pane Dock Workspace OR Welcome View
