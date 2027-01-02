@@ -556,8 +556,13 @@ pub fn show_terminal_viewport(
 
     // Copy active terminal selection on Ctrl+C / Event::Copy in both main tabs
     // and detached OS windows, without stealing Ctrl+C from a focused TextEdit
-    // (such as Command input or the Ctrl+F search box).
-    if state.has_selection() && !state.search_open && !ui.ctx().egui_wants_keyboard_input() {
+    // in THIS viewport (ignoring global focus owned by a different OS window).
+    let focus_in_this_vp = ui
+        .ctx()
+        .data(|d| d.get_temp::<egui::ViewportId>(Id::unique("wintin_focused_vp")))
+        == Some(ui.ctx().viewport_id());
+    let local_text_focused = ui.ctx().egui_wants_keyboard_input() && focus_in_this_vp;
+    if state.has_selection() && !state.search_open && !local_text_focused {
         let copy_pressed = ui.input_mut(|i| {
             let mut had_copy = false;
             i.events.retain(|ev| {

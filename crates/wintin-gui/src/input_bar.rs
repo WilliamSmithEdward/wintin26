@@ -272,6 +272,7 @@ pub fn show_input_bar(
     font_size: f32,
     modal_open: bool,
     is_primary_pane: bool,
+    is_popout: bool,
 ) -> Vec<InputBarAction> {
     let mut actions = Vec::new();
     let password_mode = engine.is_password_mode_for(ses_idx);
@@ -279,9 +280,29 @@ pub fn show_input_bar(
         .and_then(|i| engine.sessions.get(i))
         .map(|s| s.name.as_str());
     let input_id = Id::unique((id_salt, "wintin_command_input"));
+    let search_id = Id::unique((id_salt, "search_input"));
+    let vp_id = ui.ctx().viewport_id();
+    let window_active = ui.ctx().input(|i| i.viewport().focused.unwrap_or(i.focused));
 
     let is_focused = ui.memory(|m| m.has_focus(input_id));
-    let can_handle_macros = !modal_open && (is_focused || !ui.ctx().egui_wants_keyboard_input());
+    let search_focused = ui.memory(|m| m.has_focus(search_id));
+    if is_focused || search_focused {
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(Id::unique("wintin_focused_vp"), vp_id));
+    }
+    let focus_in_this_vp = ui
+        .ctx()
+        .data(|d| d.get_temp::<egui::ViewportId>(Id::unique("wintin_focused_vp")))
+        == Some(vp_id);
+    // `egui_wants_keyboard_input()` is global across all OS windows, so a focused input
+    // in the main window must never block paste/typing/macros in a popped-out window (or vice versa).
+    let other_local_widget_wants_kb = if is_popout {
+        search_focused
+    } else {
+        ui.ctx().egui_wants_keyboard_input() && focus_in_this_vp
+    };
+    let can_handle_macros =
+        window_active && !modal_open && (is_focused || !other_local_widget_wants_kb);
 
     // Check WinTin VK_* macros (F1-F12, PgUp/PgDn, and physical Numpad keys) only when
     // this input bar owns focus (or no other text input in this viewport wants keyboard input).
@@ -478,7 +499,7 @@ pub fn show_input_bar(
             state.reset_history_nav();
             state.reset_tab_cycle();
         }
-    } else if !modal_open && !ui.ctx().egui_wants_keyboard_input() {
+    } else if window_active && !modal_open && !other_local_widget_wants_kb {
         let mut pasted_text: Option<String> = None;
         let mut typed_text = String::new();
         let (enter, up, down, backspace) = ui.input_mut(|i| {
@@ -565,7 +586,6 @@ pub fn show_input_bar(
         edit_state.store(ui.ctx(), input_id);
     }
 
-    let window_active = ui.ctx().input(|i| i.viewport().focused.unwrap_or(i.focused));
     let box_stroke = if is_focused && window_active && !modal_open {
         Stroke::new(2.0, palette.highlight_border())
     } else {

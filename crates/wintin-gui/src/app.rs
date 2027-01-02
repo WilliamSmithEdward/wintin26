@@ -1314,6 +1314,7 @@ impl WinTinApp {
                 self.settings.font_size,
                 self.sidebar.show_profiles_modal,
                 is_primary_pane,
+                is_popout,
             );
             self.session_input_states.insert(ses_id, input_state);
             if !input_actions.is_empty() {
@@ -1500,6 +1501,7 @@ impl WinTinApp {
                 self.settings.font_size,
                 self.sidebar.show_profiles_modal,
                 true,
+                false,
             );
             self.input_state = input_state;
             self.handle_input_actions(None, None, input_actions);
@@ -1566,7 +1568,12 @@ impl WinTinApp {
                         .or_default()
                         .open_search();
                 }
-                if !vp_ctx.egui_wants_keyboard_input()
+                let salt = format!("detached_ses_{ses_id}");
+                let local_text_focused = vp_ctx.memory(|m| {
+                    m.has_focus(Id::unique((salt.as_str(), "wintin_command_input")))
+                        || m.has_focus(Id::unique((salt.as_str(), "search_input")))
+                });
+                if !local_text_focused
                     && vp_ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::A))
                 {
                     if let Some(idx) = self.engine.find_session_by_id(ses_id) {
