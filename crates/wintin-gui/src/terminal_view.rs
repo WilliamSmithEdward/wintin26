@@ -423,7 +423,7 @@ pub fn show_terminal_viewport(
                 Some(&visible_row_matches)
             };
 
-            paint_terminal_line(
+            let overflowed = paint_terminal_line(
                 ui,
                 rect,
                 text_origin,
@@ -442,6 +442,25 @@ pub fn show_terminal_viewport(
                 row_matches,
                 &mut state.galley_cache,
             );
+
+            let response = if overflowed && !state.dragging {
+                let tooltip_w = (outer_rect.width() * 0.72).clamp(320.0, 620.0);
+                response.on_hover_ui(|ui| {
+                    ui.set_max_width(tooltip_w);
+                    let job = build_line_layout_job(
+                        line,
+                        palette,
+                        &mono_font,
+                        &bold_font,
+                        raw_ansi_mode,
+                        None,
+                        tooltip_w,
+                    );
+                    ui.label(job);
+                })
+            } else {
+                response
+            };
 
             response.context_menu(|ui| {
                 let has_sel = state.has_selection();
@@ -702,7 +721,7 @@ fn paint_terminal_line(
     selection_range: Option<(CellPos, CellPos)>,
     search_hits: Option<&Vec<(usize, usize, bool)>>,
     galley_cache: &mut HashMap<u64, (usize, usize, Arc<egui::Galley>)>,
-) {
+) -> bool {
     let painter = ui.painter();
     let line_text = if raw_ansi_mode {
         line.raw.as_str()
@@ -793,7 +812,7 @@ fn paint_terminal_line(
 
     // 4. Layout (or reuse cached Galley) and paint text snapped to integer pixels.
     if !raw_ansi_mode && line.spans.is_empty() {
-        return;
+        return false;
     }
 
     let sig = (line.plain.len(), line.spans.len());
@@ -824,19 +843,20 @@ fn paint_terminal_line(
         galley,
         palette.terminal_fg(),
     );
+    overflowed
 }
 
-fn build_line_galley(
-    ui: &Ui,
+fn build_line_layout_job(
     line: &ScreenLine,
     palette: &ThemePalette,
     mono_font: &FontId,
     bold_font: &FontId,
     raw_ansi_mode: bool,
     trunc_cols: Option<usize>,
-) -> Arc<egui::Galley> {
+    wrap_width: f32,
+) -> LayoutJob {
     let mut job = LayoutJob::default();
-    job.wrap.max_width = f32::INFINITY;
+    job.wrap.max_width = wrap_width;
 
     if raw_ansi_mode {
         let escaped = line.raw.replace('\x1b', "ESC");
@@ -913,6 +933,27 @@ fn build_line_galley(
         );
     }
 
+    job
+}
+
+fn build_line_galley(
+    ui: &Ui,
+    line: &ScreenLine,
+    palette: &ThemePalette,
+    mono_font: &FontId,
+    bold_font: &FontId,
+    raw_ansi_mode: bool,
+    trunc_cols: Option<usize>,
+) -> Arc<egui::Galley> {
+    let job = build_line_layout_job(
+        line,
+        palette,
+        mono_font,
+        bold_font,
+        raw_ansi_mode,
+        trunc_cols,
+        f32::INFINITY,
+    );
     ui.fonts_mut(|f| f.layout_job(job))
 }
 
