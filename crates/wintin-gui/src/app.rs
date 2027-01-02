@@ -68,6 +68,10 @@ struct UiaSessionCache {
     output_label: String,
     tail_lines_label: String,
     panel_output_label: String,
+    status_author_id: String,
+    output_author_id: String,
+    tail_lines_author_id: String,
+    panel_output_author_id: String,
     query_val: String,
     status_val: String,
     transcript: String,
@@ -97,6 +101,10 @@ impl Default for UiaSessionCache {
             output_label: String::new(),
             tail_lines_label: String::new(),
             panel_output_label: String::new(),
+            status_author_id: String::new(),
+            output_author_id: String::new(),
+            tail_lines_author_id: String::new(),
+            panel_output_author_id: String::new(),
             query_val,
             status_val: String::new(),
             transcript: String::new(),
@@ -401,7 +409,7 @@ impl WinTinApp {
                 } => {
                     self.transports.remove(&session_name);
                     self.engine
-                        .handle_session_closed(&session_name, Some(&reason));
+                        .mark_session_disconnected(&session_name, Some(&reason));
                     self.process_engine_events();
                 }
                 NetMessage::Error {
@@ -446,6 +454,9 @@ impl WinTinApp {
                                 }
                             }) as Box<dyn Fn() + Send + 'static>
                         });
+                    if let Some(mut old) = self.transports.remove(&session_name) {
+                        old.close();
+                    }
                     match TcpTransport::connect(
                         session_name.clone(),
                         &host,
@@ -457,7 +468,7 @@ impl WinTinApp {
                             self.transports.insert(session_name.clone(), transport);
                         }
                         Err(err) => {
-                            self.engine.handle_session_closed(
+                            self.engine.mark_session_disconnected(
                                 &session_name,
                                 Some(&format!("Could not connect to {host}:{port}: {err}")),
                             );
@@ -468,7 +479,7 @@ impl WinTinApp {
                     if let Some(transport) = self.transports.get_mut(&session_name) {
                         if let Err(err) = transport.send_line(&line) {
                             self.transports.remove(&session_name);
-                            self.engine.handle_session_closed(
+                            self.engine.mark_session_disconnected(
                                 &session_name,
                                 Some(&format!("Send failed: {err}")),
                             );
@@ -811,6 +822,7 @@ impl WinTinApp {
                     let mut pending_reorder: Option<(u64, TabId, u64, usize)> = None;
                     let mut pending_close: Option<TabId> = None;
                     let mut pending_detach: Option<u64> = None;
+                    let mut pending_reconnect: Option<u64> = None;
 
                     self.render_dock_node(
                         ui,
@@ -823,6 +835,7 @@ impl WinTinApp {
                         &mut pending_reorder,
                         &mut pending_close,
                         &mut pending_detach,
+                        &mut pending_reconnect,
                     );
                     self.dock.root = dock_root;
 
@@ -860,7 +873,9 @@ impl WinTinApp {
                         }
                     }
 
-                    if let Some(ses_id) = pending_detach {
+                    if let Some(ses_id) = pending_reconnect {
+                        self.reconnect_session_by_id(ses_id);
+                    } else if let Some(ses_id) = pending_detach {
                         self.detach_session(ses_id);
                     } else if let Some(tab) = pending_close {
                         self.close_tab(&tab);
@@ -964,6 +979,7 @@ impl WinTinApp {
         pending_reorder: &mut Option<(u64, TabId, u64, usize)>,
         pending_close: &mut Option<TabId>,
         pending_detach: &mut Option<u64>,
+        pending_reconnect: &mut Option<u64>,
     ) {
         match node {
             DockNode::Split {
@@ -999,6 +1015,7 @@ impl WinTinApp {
                             pending_reorder,
                             pending_close,
                             pending_detach,
+                            pending_reconnect,
                         );
                         handle_splitter(ui, *id, *dir, handle_r, ratio, w, &self.palette);
                         self.render_dock_node(
@@ -1012,6 +1029,7 @@ impl WinTinApp {
                             pending_reorder,
                             pending_close,
                             pending_detach,
+                            pending_reconnect,
                         );
                     }
                     SplitDir::Vertical => {
@@ -1038,6 +1056,7 @@ impl WinTinApp {
                             pending_reorder,
                             pending_close,
                             pending_detach,
+                            pending_reconnect,
                         );
                         handle_splitter(ui, *id, *dir, handle_r, ratio, h, &self.palette);
                         self.render_dock_node(
@@ -1051,6 +1070,7 @@ impl WinTinApp {
                             pending_reorder,
                             pending_close,
                             pending_detach,
+                            pending_reconnect,
                         );
                     }
                 }
@@ -1109,12 +1129,25 @@ impl WinTinApp {
                                     *pending_close = Some(tab.clone());
                                 }
                                 if let TabId::Session(ses_id) = *tab {
+                                    let is_connected = self
+                                        .engine
+                                        .find_session_by_id(ses_id)
+                                        .is_some_and(|idx| self.engine.sessions[idx].connected);
                                     pill.response.context_menu(|ui| {
+                                        if !is_connected && ui.button("Reconnect").clicked() {
+                                            *pending_reconnect = Some(ses_id);
+                                            ui.close();
+                                        }
                                         if ui.button("Pop Out to Window").clicked() {
                                             *pending_detach = Some(ses_id);
                                             ui.close();
                                         }
-                                        if ui.button("Disconnect").clicked() {
+                                        let close_label = if is_connected {
+                                            "Disconnect"
+                                        } else {
+                                            "Close Tab"
+                                        };
+                                        if ui.button(close_label).clicked() {
                                             *pending_close = Some(tab.clone());
                                             ui.close();
                                         }
@@ -1125,7 +1158,9 @@ impl WinTinApp {
                     },
                 );
 
-                // Pane body
+                // Pane body: always render the active tab so UIA nodes (`Command input`,
+                // `Terminal output`, `Session status`, etc.) never transiently disappear
+                // during resize or minimization frames. Only record non-collapsed sizes.
                 let active_tab = tabs[*active].clone();
                 if body_rect.height() > 16.0 && body_rect.width() > 16.0 {
                     let sz = body_rect.size();
@@ -1135,11 +1170,18 @@ impl WinTinApp {
                     if let TabId::Session(ses_id) = active_tab {
                         self.session_surface_sizes.insert(ses_id, sz);
                     }
-                    ui.scope_builder(egui::UiBuilder::new().max_rect(body_rect), |ui| {
-                        ui.set_clip_rect(body_rect);
-                        self.render_tab_body(ui, ctx, leaf_id, &active_tab);
-                    });
                 }
+                let safe_body = Rect::from_min_max(
+                    body_rect.min,
+                    Pos2::new(
+                        body_rect.max.x.max(body_rect.min.x + 1.0),
+                        body_rect.max.y.max(body_rect.min.y + 1.0),
+                    ),
+                );
+                ui.scope_builder(egui::UiBuilder::new().max_rect(safe_body), |ui| {
+                    ui.set_clip_rect(safe_body);
+                    self.render_tab_body(ui, ctx, leaf_id, &active_tab);
+                });
 
                 // Tab-bar reorder indicator when dragging a tab over this pane's header,
                 // 5-way Drag Compass overlay when dragging over the pane body, or
@@ -1221,6 +1263,7 @@ impl WinTinApp {
                     self.settings.line_height_mult,
                     self.settings.raw_ansi_mode,
                     false,
+                    false,
                 );
                 self.last_visible_rows = visible_rows;
                 expose_console_uia_node(ui, &self.engine.windows[wid].buffer, &salt);
@@ -1289,6 +1332,7 @@ impl WinTinApp {
                 .session_terminal_states
                 .remove(&ses_id)
                 .unwrap_or_default();
+            let show_reconnect = is_popout && !self.engine.sessions[ses_idx].connected;
             let (term_actions, visible_rows) = show_terminal_viewport(
                 ui,
                 salt,
@@ -1299,6 +1343,7 @@ impl WinTinApp {
                 self.settings.line_height_mult,
                 self.settings.raw_ansi_mode,
                 is_popout,
+                show_reconnect,
             );
             self.session_terminal_states.insert(ses_id, view_state);
             self.last_visible_rows = visible_rows;
@@ -1482,14 +1527,11 @@ impl WinTinApp {
                 continue;
             };
             let ses_name = self.engine.sessions[ses_idx].name.clone();
-            let ses_host = self.engine.sessions[ses_idx].host.clone();
-            let ses_port = self.engine.sessions[ses_idx].port;
-            let disp_title = self
+            let title = self
                 .session_titles
                 .get(&ses_id)
                 .cloned()
                 .unwrap_or_else(|| ses_name.clone());
-            let title = format!("WinTin26 - {disp_title} ({ses_host}:{ses_port})");
             let vp_id = detached_viewport_id(ses_id);
 
             let inner_size = self
@@ -1792,6 +1834,21 @@ impl WinTinApp {
                         ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(target));
                     }
                 }
+                TerminalAction::Reconnect => {
+                    if let Some(idx) = ses_idx.filter(|&i| i < self.engine.sessions.len()) {
+                        let id = self.engine.sessions[idx].id;
+                        self.reconnect_session_by_id(id);
+                    }
+                }
+            }
+        }
+    }
+
+    fn reconnect_session_by_id(&mut self, ses_id: u64) {
+        if let Some(idx) = self.engine.find_session_by_id(ses_id) {
+            let name = self.engine.sessions[idx].name.clone();
+            if self.engine.reconnect_session(&name) {
+                self.process_engine_events();
             }
         }
     }
@@ -2032,6 +2089,10 @@ fn expose_session_uia_nodes(
         cache.output_label = format!("Terminal output ({})", ses.name);
         cache.tail_lines_label = format!("Output tail lines ({})", ses.name);
         cache.panel_output_label = format!("Panel output ({})", ses.name);
+        cache.status_author_id = format!("WinTin26.SessionStatus.{}", ses.name);
+        cache.output_author_id = format!("WinTin26.TerminalOutput.{}", ses.name);
+        cache.tail_lines_author_id = format!("WinTin26.OutputTailLines.{}", ses.name);
+        cache.panel_output_author_id = format!("WinTin26.PanelOutput.{}", ses.name);
     }
 
     let buf_ver = ses.buffer.version();
@@ -2117,22 +2178,26 @@ fn expose_session_uia_nodes(
 
     ui.ctx().accesskit_node_builder(status_id, |node| {
         node.set_label(cache.status_label.as_str());
+        node.set_author_id(cache.status_author_id.as_str());
         node.set_value(cache.status_val.as_str());
         node.set_read_only();
     });
     ui.ctx().accesskit_node_builder(output_id, |node| {
         node.set_label(cache.output_label.as_str());
+        node.set_author_id(cache.output_author_id.as_str());
         node.set_value(cache.transcript.as_str());
         node.set_read_only();
     });
     ui.ctx().accesskit_node_builder(tail_lines_id, |node| {
         node.set_role(egui::accesskit::Role::TextInput);
         node.set_label(cache.tail_lines_label.as_str());
+        node.set_author_id(cache.tail_lines_author_id.as_str());
         node.set_value(cache.query_val.as_str());
         node.add_action(egui::accesskit::Action::SetValue);
     });
     ui.ctx().accesskit_node_builder(panel_output_id, |node| {
         node.set_label(cache.panel_output_label.as_str());
+        node.set_author_id(cache.panel_output_author_id.as_str());
         node.set_value(cache.panel_transcript.as_str());
         node.set_read_only();
     });

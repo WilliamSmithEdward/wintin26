@@ -245,3 +245,40 @@ fn regression_session_died_notice_never_pollutes_other_session_buffer() {
         "other session's window must never receive Ceralicia's DIED/ACTIVATED notice"
     );
 }
+
+#[test]
+fn regression_mark_disconnected_preserves_session_and_reconnects_in_place() {
+    let mut e = WinTinEngine::new();
+    e.create_local_session("Payne", "mud.example.org", 4000)
+        .unwrap();
+    e.submit_input("#alias {hi} {say hello}");
+    e.drain_events();
+
+    e.mark_session_disconnected("Payne", Some("Remote host closed the connection."));
+    let idx = e
+        .find_session_index("Payne")
+        .expect("disconnected session must stay open");
+    assert!(!e.sessions[idx].connected);
+    assert!(
+        e.sessions[idx]
+            .buffer
+            .lines()
+            .iter()
+            .any(|l| l.plain.contains("DISCONNECTED")),
+        "disconnect notice must appear in the session's own buffer"
+    );
+    assert!(e.sessions[idx].aliases.search_exact("hi").is_some());
+
+    e.drain_events();
+    assert!(e.reconnect_session("Payne"));
+    assert!(e.sessions[idx].connected);
+    let events = e.drain_events();
+    assert!(
+        events.iter().any(|ev| matches!(
+            ev,
+            EngineEvent::ConnectTcp { session_name, host, port }
+                if session_name == "Payne" && host == "mud.example.org" && *port == 4000
+        )),
+        "reconnect must emit ConnectTcp for the same host:port, got: {events:?}"
+    );
+}
