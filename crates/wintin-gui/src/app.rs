@@ -2076,16 +2076,18 @@ fn expose_session_uia_nodes(
     let Some(ses) = engine.sessions.get(ses_idx) else {
         return;
     };
-    let rect = ui.max_rect();
+    let zero_rect = Rect::from_min_size(ui.max_rect().min, Vec2::ZERO);
     let status_id = Id::unique((salt, "uia_session_status"));
     let output_id = Id::unique((salt, "uia_terminal_output"));
     let tail_lines_id = Id::unique((salt, "uia_tail_lines"));
     let panel_output_id = Id::unique((salt, "uia_panel_output"));
 
-    let _ = ui.interact(rect, status_id, Sense::hover());
-    let _ = ui.interact(rect, output_id, Sense::hover());
-    let _ = ui.interact(Rect::from_min_size(rect.min, Vec2::ZERO), tail_lines_id, Sense::hover());
-    let _ = ui.interact(Rect::from_min_size(rect.min, Vec2::ZERO), panel_output_id, Sense::hover());
+    // Keep all hidden UIA telemetry nodes zero-footprint so they never shadow
+    // mouse hover, drag-selection, overflow tooltips, or context menus on terminal rows.
+    let _ = ui.interact(zero_rect, status_id, Sense::hover());
+    let _ = ui.interact(zero_rect, output_id, Sense::hover());
+    let _ = ui.interact(zero_rect, tail_lines_id, Sense::hover());
+    let _ = ui.interact(zero_rect, panel_output_id, Sense::hover());
 
     // Allow UIA callers (Cubit) to configure tail lines, incremental `since=<seq>`
     // delta reads, or selective `find=` / `regex=` searches (all lines by default or
@@ -2232,9 +2234,9 @@ fn detached_viewport_id(ses_id: u64) -> ViewportId {
 }
 
 fn expose_console_uia_node(ui: &mut Ui, buf: &ScreenBuffer, salt: &str) {
-    let rect = ui.max_rect();
+    let zero_rect = Rect::from_min_size(ui.max_rect().min, Vec2::ZERO);
     let output_id = Id::unique((salt, "uia_console_output"));
-    let _ = ui.interact(rect, output_id, Sense::hover());
+    let _ = ui.interact(zero_rect, output_id, Sense::hover());
     let transcript = UiaOutputQuery::Tail(UIA_DEFAULT_TAIL_LINES).execute(buf);
     ui.ctx().accesskit_node_builder(output_id, |node| {
         node.set_label("Terminal output");
