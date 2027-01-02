@@ -442,6 +442,52 @@ impl WinTinEngine {
         }
     }
 
+    /// Mark a live session disconnected WITHOUT closing/removing it so its tab or
+    /// popped-out OS window stays open for inspection and one-click Reconnect.
+    pub fn mark_session_disconnected(&mut self, name: &str, reason: Option<&str>) {
+        let Some(idx) = self.find_session_index(name) else {
+            return;
+        };
+        let was_connected = self.sessions[idx].connected;
+        self.sessions[idx].connected = false;
+        self.sessions[idx].hide_input = false;
+        if self.active_session == Some(idx) {
+            self.term_echoing = true;
+        }
+        if was_connected {
+            let msg = if let Some(reason) = reason.filter(|r| !r.is_empty()) {
+                format!("#SESSION '{name}' DISCONNECTED ({reason}).")
+            } else {
+                format!("#SESSION '{name}' DISCONNECTED.")
+            };
+            self.tintin_puts2(&msg, Some(idx));
+        }
+        self.events.push(EngineEvent::DisconnectSession {
+            session_name: name.to_string(),
+        });
+    }
+
+    /// Reconnect an existing (disconnected) session in-place, preserving its tab/window,
+    /// scrollback buffer, and scripting lists (`aliases`, `actions`, `myvars`, etc.).
+    pub fn reconnect_session(&mut self, name: &str) -> bool {
+        let Some(idx) = self.find_session_index(name) else {
+            return false;
+        };
+        let host = self.sessions[idx].host.clone();
+        let port = self.sessions[idx].port;
+        self.sessions[idx].connected = true;
+        self.sessions[idx].hide_input = false;
+        self.sessions[idx].partial_line.clear();
+        self.sessions[idx].telnet = crate::telnet::TelnetCodec::default();
+        self.tintin_puts2(&format!("#RECONNECTING TO '{host}:{port}'..."), Some(idx));
+        self.events.push(EngineEvent::ConnectTcp {
+            session_name: name.to_string(),
+            host,
+            port,
+        });
+        true
+    }
+
     /// Submit a complete user input line to the active session.
     pub fn submit_input(&mut self, raw_input: &str) {
         self.submit_input_for_session(None, raw_input);

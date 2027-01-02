@@ -33,6 +33,7 @@ pub enum TerminalAction {
     FocusInput,
     OpenUrl(String),
     MatchMainWindowSize,
+    Reconnect,
 }
 
 /// Persistent view state for a terminal viewport (scroll lock, selection, search).
@@ -245,6 +246,7 @@ pub fn show_terminal_viewport(
     line_height_mult: f32,
     raw_ansi_mode: bool,
     is_popout: bool,
+    show_reconnect: bool,
 ) -> (Vec<TerminalAction>, usize) {
     let mut actions = Vec::new();
     state.sync_buffer_changes(buffer);
@@ -495,6 +497,10 @@ pub fn show_terminal_viewport(
                 }
                 if is_popout {
                     ui.separator();
+                    if show_reconnect && ui.button("Reconnect").clicked() {
+                        actions.push(TerminalAction::Reconnect);
+                        ui.close();
+                    }
                     if ui.button("Make same size as main window").clicked() {
                         actions.push(TerminalAction::MatchMainWindowSize);
                         ui.close();
