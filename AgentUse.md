@@ -19,18 +19,18 @@ Dragging a detached OS window back over the main window darkens the dragged wind
 
 ## Accessible UIA Nodes (Per Session Window)
 
-Every live session viewport (both in docked split panes and in detached OS windows) exposes six deterministic UIA elements:
+Every live session viewport (both in docked split panes and in detached OS windows) exposes six deterministic UIA elements with stable `AutomationId` values (unaffected by tab reordering, splitting, or pop-outs) and never drops them during layout resize/minimization frames:
 
-| UIA Name (`Label`) | Role / Type | Purpose |
-|---|---|---|
-| `Command input (<session_name>)` | Text input | Send commands to `<session_name>` (coalesces rapid same-tick `SetValue` calls in order) |
-| `Send` | Button (invisible UIA target) | Submit current command input (UIA `InvokePattern`) |
-| `Session status (<session_name>)` | Read-only value | Machine-readable state summary (fires `UIA_ValueValuePropertyId` on change) |
-| `Terminal output (<session_name>)` | Read-only value | ANSI-stripped plain-text output matching the active query (default: last `300` lines; fires `UIA_ValueValuePropertyId` on change) |
-| `Output tail lines (<session_name>)` | Text input (invisible UIA target) | Query control (`300`, `since=<seq>`, `find=...`, `regex=...`) via `SetValue` without focusing |
-| `Panel output (<session_name>)` | Read-only value | Sticky 50-line high-priority comms/alert ring buffer populated via `#panel` (never scrolled out by combat/speedwalk; fires `UIA_ValueValuePropertyId` on change) |
+| UIA Name (`Label`) | `AutomationId` | Role / Type | Purpose |
+|---|---|---|---|
+| `Command input (<session_name>)` | `WinTin26.CommandInput.<session_name>` | Text input | Send commands to `<session_name>` (coalesces rapid same-tick `SetValue` calls in order) |
+| `Send` | `WinTin26.Send.<session_name>` | Button (invisible UIA target) | Submit current command input (UIA `InvokePattern`) |
+| `Session status (<session_name>)` | `WinTin26.SessionStatus.<session_name>` | Read-only value | Machine-readable state summary (fires `UIA_ValueValuePropertyId` on change) |
+| `Terminal output (<session_name>)` | `WinTin26.TerminalOutput.<session_name>` | Read-only value | ANSI-stripped plain-text output matching the active query (default: last `300` lines; fires `UIA_ValueValuePropertyId` on change) |
+| `Output tail lines (<session_name>)` | `WinTin26.OutputTailLines.<session_name>` | Text input (invisible UIA target) | Query control (`300`, `since=<seq>`, `find=...`, `regex=...`) via `SetValue` without focusing |
+| `Panel output (<session_name>)` | `WinTin26.PanelOutput.<session_name>` | Read-only value | Sticky 50-line high-priority comms/alert ring buffer populated via `#panel` (never scrolled out by combat/speedwalk; fires `UIA_ValueValuePropertyId` on change) |
 
-When no session tab is open (Welcome view), the bottom input bar exposes `Command input` and `Send`.
+When no session tab is open (Welcome view), the bottom input bar exposes `Command input` (`WinTin26.CommandInput`) and `Send` (`WinTin26.Send`).
 
 ### `Session status (<session_name>)` Format
 

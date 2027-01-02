@@ -68,6 +68,10 @@ struct UiaSessionCache {
     output_label: String,
     tail_lines_label: String,
     panel_output_label: String,
+    status_author_id: String,
+    output_author_id: String,
+    tail_lines_author_id: String,
+    panel_output_author_id: String,
     query_val: String,
     status_val: String,
     transcript: String,
@@ -97,6 +101,10 @@ impl Default for UiaSessionCache {
             output_label: String::new(),
             tail_lines_label: String::new(),
             panel_output_label: String::new(),
+            status_author_id: String::new(),
+            output_author_id: String::new(),
+            tail_lines_author_id: String::new(),
+            panel_output_author_id: String::new(),
             query_val,
             status_val: String::new(),
             transcript: String::new(),
@@ -1150,7 +1158,9 @@ impl WinTinApp {
                     },
                 );
 
-                // Pane body
+                // Pane body: always render the active tab so UIA nodes (`Command input`,
+                // `Terminal output`, `Session status`, etc.) never transiently disappear
+                // during resize or minimization frames. Only record non-collapsed sizes.
                 let active_tab = tabs[*active].clone();
                 if body_rect.height() > 16.0 && body_rect.width() > 16.0 {
                     let sz = body_rect.size();
@@ -1160,11 +1170,18 @@ impl WinTinApp {
                     if let TabId::Session(ses_id) = active_tab {
                         self.session_surface_sizes.insert(ses_id, sz);
                     }
-                    ui.scope_builder(egui::UiBuilder::new().max_rect(body_rect), |ui| {
-                        ui.set_clip_rect(body_rect);
-                        self.render_tab_body(ui, ctx, leaf_id, &active_tab);
-                    });
                 }
+                let safe_body = Rect::from_min_max(
+                    body_rect.min,
+                    Pos2::new(
+                        body_rect.max.x.max(body_rect.min.x + 1.0),
+                        body_rect.max.y.max(body_rect.min.y + 1.0),
+                    ),
+                );
+                ui.scope_builder(egui::UiBuilder::new().max_rect(safe_body), |ui| {
+                    ui.set_clip_rect(safe_body);
+                    self.render_tab_body(ui, ctx, leaf_id, &active_tab);
+                });
 
                 // Tab-bar reorder indicator when dragging a tab over this pane's header,
                 // 5-way Drag Compass overlay when dragging over the pane body, or
@@ -2072,6 +2089,10 @@ fn expose_session_uia_nodes(
         cache.output_label = format!("Terminal output ({})", ses.name);
         cache.tail_lines_label = format!("Output tail lines ({})", ses.name);
         cache.panel_output_label = format!("Panel output ({})", ses.name);
+        cache.status_author_id = format!("WinTin26.SessionStatus.{}", ses.name);
+        cache.output_author_id = format!("WinTin26.TerminalOutput.{}", ses.name);
+        cache.tail_lines_author_id = format!("WinTin26.OutputTailLines.{}", ses.name);
+        cache.panel_output_author_id = format!("WinTin26.PanelOutput.{}", ses.name);
     }
 
     let buf_ver = ses.buffer.version();
@@ -2157,22 +2178,26 @@ fn expose_session_uia_nodes(
 
     ui.ctx().accesskit_node_builder(status_id, |node| {
         node.set_label(cache.status_label.as_str());
+        node.set_author_id(cache.status_author_id.as_str());
         node.set_value(cache.status_val.as_str());
         node.set_read_only();
     });
     ui.ctx().accesskit_node_builder(output_id, |node| {
         node.set_label(cache.output_label.as_str());
+        node.set_author_id(cache.output_author_id.as_str());
         node.set_value(cache.transcript.as_str());
         node.set_read_only();
     });
     ui.ctx().accesskit_node_builder(tail_lines_id, |node| {
         node.set_role(egui::accesskit::Role::TextInput);
         node.set_label(cache.tail_lines_label.as_str());
+        node.set_author_id(cache.tail_lines_author_id.as_str());
         node.set_value(cache.query_val.as_str());
         node.add_action(egui::accesskit::Action::SetValue);
     });
     ui.ctx().accesskit_node_builder(panel_output_id, |node| {
         node.set_label(cache.panel_output_label.as_str());
+        node.set_author_id(cache.panel_output_author_id.as_str());
         node.set_value(cache.panel_transcript.as_str());
         node.set_read_only();
     });

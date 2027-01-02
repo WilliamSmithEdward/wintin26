@@ -1,5 +1,5 @@
 use egui::{Key, Modifiers, Vec2};
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use egui_kittest::Harness;
 use std::net::TcpListener;
 use std::path::PathBuf;
@@ -532,6 +532,32 @@ fn gui_uia_automation_submission_profile_inheritance_and_session_isolation() {
     assert!(
         status_cleared.contains("panel_seq=2;"),
         "status_cleared={status_cleared}"
+    );
+
+    // 6. Verify stable, predictable UIA AutomationIds (`author_id`) on all 6 session nodes.
+    assert_eq!(
+        harness.get_by_label("Command input (payne)").accesskit_node().author_id(),
+        Some("WinTin26.CommandInput.payne")
+    );
+    assert_eq!(
+        harness.get_by_label("Send").accesskit_node().author_id(),
+        Some("WinTin26.Send.payne")
+    );
+    assert_eq!(
+        harness.get_by_label("Session status (payne)").accesskit_node().author_id(),
+        Some("WinTin26.SessionStatus.payne")
+    );
+    assert_eq!(
+        harness.get_by_label("Terminal output (payne)").accesskit_node().author_id(),
+        Some("WinTin26.TerminalOutput.payne")
+    );
+    assert_eq!(
+        harness.get_by_label("Output tail lines (payne)").accesskit_node().author_id(),
+        Some("WinTin26.OutputTailLines.payne")
+    );
+    assert_eq!(
+        harness.get_by_label("Panel output (payne)").accesskit_node().author_id(),
+        Some("WinTin26.PanelOutput.payne")
     );
 }
 

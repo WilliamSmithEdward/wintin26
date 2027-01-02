@@ -674,12 +674,19 @@ pub fn show_input_bar(
         state.last_edit_time = now_time;
     }
 
-    let acc_label = match session_name {
-        Some(name) => format!("Command input ({name})"),
-        None => "Command input".to_string(),
+    let (acc_label, acc_author_id) = match session_name {
+        Some(name) => (
+            format!("Command input ({name})"),
+            format!("WinTin26.CommandInput.{name}"),
+        ),
+        None => (
+            "Command input".to_string(),
+            "WinTin26.CommandInput".to_string(),
+        ),
     };
     ui.ctx().accesskit_node_builder(input_id, |node| {
         node.set_label(acc_label);
+        node.set_author_id(acc_author_id);
     });
 
     if state.request_focus && !modal_open {
@@ -692,9 +699,14 @@ pub fn show_input_bar(
     let send_id = Id::unique((id_salt, "wintin_uia_send"));
     let send_rect = Rect::from_min_size(box_rect.right_center(), Vec2::ZERO);
     let send_resp = ui.interact(send_rect, send_id, Sense::click());
+    let send_author_id = match session_name {
+        Some(name) => format!("WinTin26.Send.{name}"),
+        None => "WinTin26.Send".to_string(),
+    };
     ui.ctx().accesskit_node_builder(send_id, |node| {
         node.set_role(egui::accesskit::Role::Button);
         node.set_label("Send");
+        node.set_author_id(send_author_id);
     });
     if !modal_open && send_resp.clicked() {
         submit_now = true;
