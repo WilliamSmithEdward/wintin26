@@ -565,7 +565,8 @@ pub fn show_input_bar(
         edit_state.store(ui.ctx(), input_id);
     }
 
-    let box_stroke = if is_focused && !modal_open {
+    let window_active = ui.ctx().input(|i| i.viewport().focused.unwrap_or(i.focused));
+    let box_stroke = if is_focused && window_active && !modal_open {
         Stroke::new(2.0, palette.highlight_border())
     } else {
         Stroke::new(1.0, palette.border())
@@ -638,8 +639,9 @@ pub fn show_input_bar(
     }
 
     // Paint a crisp, vertically centered caret with a 2px gap at the end of the text.
-    // Stay solid for 500ms after any edit so active typing feels instant and steady.
-    if (response.has_focus() || state.request_focus) && !modal_open {
+    // Stay solid for 500ms after any edit so active typing feels instant and steady,
+    // and hide both focus ring and caret when this OS window is inactive.
+    if (response.has_focus() || state.request_focus) && window_active && !modal_open {
         let elapsed_since_edit = (now_time - state.last_edit_time).max(0.0);
         let blink_on = elapsed_since_edit < 0.5 || ((elapsed_since_edit * 1.9) as i64) % 2 == 0;
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(520));
