@@ -146,6 +146,7 @@ pub struct WinTinApp {
 
     last_visible_rows: usize,
     last_style_key: Option<(ThemePalette, u32, u32)>,
+    last_main_window_title: String,
     fonts_initialized: bool,
 
     transports: HashMap<String, TcpTransport>,
@@ -236,6 +237,7 @@ impl WinTinApp {
             quit_requested: false,
             last_visible_rows: 30,
             last_style_key: None,
+            last_main_window_title: "WinTin26".to_string(),
             fonts_initialized: false,
             transports: HashMap::new(),
             net_tx,
@@ -964,6 +966,21 @@ impl WinTinApp {
 
         // 6. Detached Multi-Window Sessions (independent OS windows for Cubit UIA / dual-boxing)
         self.render_detached_windows(&ctx);
+
+        // 7. Keep the main OS window title synced to the active tab (`Mud > Character`, or `WinTin26` when empty)
+        self.sync_main_window_title(&ctx);
+    }
+
+    fn sync_main_window_title(&mut self, ctx: &Context) {
+        let desired = self
+            .dock
+            .focused_tab()
+            .map(|tab| self.tab_display_info(&tab).0)
+            .unwrap_or_else(|| "WinTin26".to_string());
+        if self.last_main_window_title != desired {
+            self.last_main_window_title = desired.clone();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(desired));
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
